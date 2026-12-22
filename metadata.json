@@ -1,0 +1,6 @@
+{
+  "name": "AI Diary",
+  "description": "Локальный чат с нейросетью на устройстве (Google LiteRT-LM), отдельными чатами и индивидуальными дневниками памяти.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

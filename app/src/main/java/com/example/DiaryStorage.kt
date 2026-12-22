@@ -1,0 +1,1004 @@
+package com.example
+
+import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+data class PreparedMemoryBlock(
+    val memoryText: String,
+    val loadedClusterIds: List<String>,
+    val loadedClusterCount: Int,
+    val charCount: Int,
+    val fromCache: Boolean,
+    val prepTimeMs: Long,
+    val searchTimeMs: Long = 0L
+)
+
+data class ConsolidationPromptData(
+    val systemInstruction: String,
+    val userPrompt: String,
+    val estimatedTokens: Int
+)
+
+data class ConsolidationOutcome(
+    val state: DiaryState,
+    val report: DiaryConsolidationReport
+)
+
+private data class CachedMemoryBlock(
+    val versionStamp: Long,
+    val clusterIdsKey: String,
+    val memoryText: String,
+    val loadedClusterIds: List<String>
+)
+
+/**
+ * Управляет всеми 8 типами иерархических многофайловых дневников для каждого чата:
+ * filesDir/chats/<chatId>/diaries/<diaryType.id>/
+ *   - manifest.json (реестр маршрутов кластеров: ID -> .txt-файл, связи, tier, токены)
+ *   - memory_index.txt (компактный #IDX для быстрого планирования чтения/записи)
+ *   - memory_diary.txt (единый файл для Быстрый / Умный быстрый)
+ *   - topics/<topic_slug>.txt, shards/shard_NNN.txt, archive/cold_YYYY.txt (для старших режимов)
+ *   - index.json (инвертированный индекс BM25)
+ *   - last_report.json / logs/fallback_tail.log (отчёты и безопасный откат)
+ */
+class DiaryStorage(context: Context) {
+
+    private val chatsRootDir: File = File(context.filesDir, CHATS_DIR_NAME)
+    private val legacyDiaryFile: File = File(context.filesDir, DIARY_FILE_NAME)
+
+    val storageManager = ClusterStorageManager()
+    val patchApplier = MemoryPatchApplier(storageManager)
+
+    // Кэш собранного блока памяти между ходами при неизменном наборе кластеров и версии дневника
+    private val assembledMemoryCache = object : LinkedHashMap<String, CachedMemoryBlock>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedMemoryBlock>?): Boolean {
+            return size > MAX_ASSEMBLED_CACHE
+        }
+    }
+
+    fun diaryDirFor(chatId: String, type: DiaryType): File =
+        File(File(File(chatsRootDir, chatId), DIARIES_DIR_NAME), type.id)
+
+    fun diaryFileFor(chatId: String, type: DiaryType = DiaryType.FAST): File {
+        val dir = diaryDirFor(chatId, type)
+        val multi = storageManager.singleDiaryFile(dir)
+        val legacy = File(dir, DIARY_FILE_NAME)
+        return when {
+            storageManager.isSingleFileMode(type) && multi.exists() -> multi
+            !storageManager.isSingleFileMode(type) && storageManager.textIndexFile(dir).exists() ->
+                storageManager.textIndexFile(dir)
+            else -> legacy
+        }
+    }
+
+    fun filePathFor(chatId: String, type: DiaryType = DiaryType.FAST): String =
+        diaryFileFor(chatId, type).absolutePath
+
+    fun hasAnyDiaryData(chatId: String): Boolean {
+        val chatDiariesDir = File(File(chatsRootDir, chatId), DIARIES_DIR_NAME)
+        if (!chatDiariesDir.exists()) return false
+        return DiaryType.entries.any { type ->
+            val dir = diaryDirFor(chatId, type)
+            storageManager.manifestFile(dir).exists() ||
+                storageManager.singleDiaryFile(dir).exists() ||
+                storageManager.textIndexFile(dir).exists() ||
+                storageManager.legacyDiaryFile(dir).exists()
+        }
+    }
+
+    suspend fun read(
+        chatId: String,
+        type: DiaryType,
+        preferredSelectedFile: String? = null
+    ): DiaryState = withContext(Dispatchers.IO) {
+        if (chatId.isBlank()) return@withContext DiaryState(diaryType = type)
+        val dir = diaryDirFor(chatId, type)
+        val mainFile = diaryFileFor(chatId, type)
+        try {
+            val manifest = storageManager.loadManifest(dir, type)
+            val files = storageManager.listDiaryFiles(dir, type)
+            val lastReport = readLastReport(dir)
+
+            if (manifest.entries.isEmpty() && files.isEmpty()) {
+                return@withContext DiaryState(
+                    chatId = chatId,
+                    diaryType = type,
+                    content = "",
+                    lastUpdatedMillis = 0L,
+                    filePath = mainFile.absolutePath,
+                    lastConsolidationReport = lastReport
+                )
+            }
+
+            val hydratedClusters = storageManager.hydrateAllClusters(dir, type, manifest)
+            val displayDoc = DiaryDocument(
+                mode = type,
+                processedMessages = manifest.processedMessages,
+                updatedDate = manifest.updatedAtIso,
+                clusters = hydratedClusters
+            )
+            val displayText = if (hydratedClusters.isNotEmpty()) {
+                DiaryCodec.serializeFullDocument(displayDoc, includeBodies = true)
+            } else {
+                storageManager.readFileTextLocked(mainFile)
+            }
+
+            val chosenFile = preferredSelectedFile
+                ?.takeIf { candidate -> files.any { it.relativePath == candidate } }
+                ?: files.firstOrNull { !it.isIndex }?.relativePath
+                ?: files.firstOrNull()?.relativePath
+
+            val selectedContent = if (chosenFile != null) {
+                storageManager.readRelativeTxtFile(dir, chosenFile)
+            } else {
+                ""
+            }
+
+            val shardCount = files.count {
+                !it.isIndex && (
+                    it.relativePath.startsWith("${ClusterStorageManager.TOPICS_DIR_NAME}/") ||
+                        it.relativePath.startsWith("${ClusterStorageManager.SHARDS_DIR_NAME}/") ||
+                        it.relativePath.startsWith("${ClusterStorageManager.ARCHIVE_DIR_NAME}/")
+                    )
+            }
+
+            val updatedStamp = listOfNotNull(
+                storageManager.manifestFile(dir).takeIf { it.exists() }?.lastModified(),
+                mainFile.takeIf { it.exists() }?.lastModified()
+            ).maxOrNull() ?: 0L
+
+            DiaryState(
+                chatId = chatId,
+                diaryType = type,
+                content = displayText,
+                lastUpdatedMillis = updatedStamp,
+                filePath = mainFile.absolutePath,
+                clusterCount = manifest.entries.size,
+                shardCount = shardCount,
+                totalIndexedMessages = manifest.processedMessages,
+                clusters = manifest.entries,
+                files = files,
+                selectedFilePath = chosenFile,
+                selectedFileContent = selectedContent,
+                lastConsolidationReport = lastReport,
+                indexSizeBytes = storageManager.indexSizeBytes(dir),
+                lastTouchedFilesCount = lastReport?.touchedFilesCount ?: 0
+            )
+        } catch (_: Exception) {
+            DiaryState(
+                chatId = chatId,
+                diaryType = type,
+                content = "",
+                lastUpdatedMillis = 0L,
+                filePath = mainFile.absolutePath
+            )
+        }
+    }
+
+    suspend fun writeRaw(chatId: String, type: DiaryType, rawContent: String): Result<DiaryState> =
+        withContext(Dispatchers.IO) {
+            try {
+                val dir = diaryDirFor(chatId, type)
+                val trimmed = rawContent.trim()
+                if (trimmed.isEmpty()) {
+                    storageManager.clearDiary(dir)
+                    invalidateLruFor(chatId, type)
+                    return@withContext Result.success(
+                        DiaryState(
+                            chatId = chatId,
+                            diaryType = type,
+                            content = "",
+                            lastUpdatedMillis = 0L,
+                            filePath = diaryFileFor(chatId, type).absolutePath
+                        )
+                    )
+                }
+
+                val parsed = DiaryCodec.parseDocument(trimmed, type)
+                    .copy(mode = type, updatedDate = DiaryCodec.todayIso())
+                val existingManifest = storageManager.loadManifest(dir, type)
+                val updatedMap = LinkedHashMap<String, DiaryCluster>()
+                parsed.clusters.forEach { c ->
+                    val targetPath = c.shardFileName ?: storageManager.chooseTargetFilePath(
+                        diaryDir = dir,
+                        type = type,
+                        topic = c.domainTag.ifBlank { DiaryCodec.inferDomain(c.title) },
+                        requestedShard = null,
+                        existingManifest = existingManifest
+                    )
+                    updatedMap[c.id] = c.copy(shardFileName = targetPath)
+                }
+                storageManager.persistClusterUpdates(
+                    diaryDir = dir,
+                    type = type,
+                    processedMessages = parsed.processedMessages,
+                    updatedClustersById = updatedMap,
+                    existingManifest = existingManifest,
+                    dirtyClusterIds = updatedMap.keys
+                )
+                invalidateLruFor(chatId, type)
+                Result.success(read(chatId, type))
+            } catch (e: Exception) {
+                Result.failure(
+                    Exception("Не удалось сохранить дневник: ${e.localizedMessage ?: e.javaClass.simpleName}")
+                )
+            }
+        }
+
+    /**
+     * Быстрый этап чтения ДО вызова LLM:
+     * 1) Читает компактный manifest.json / #IDX без полной загрузки всех `.txt`.
+     * 2) Подгружает 1–2 релевантных кластера + связанные по ID узлы из любых файлов.
+     * 3) Строго соблюдает бюджет токенов (~1050 токенов памяти под лимит 4096).
+     */
+    suspend fun prepareMemoryBlock(
+        chatId: String,
+        type: DiaryType,
+        userQuery: String
+    ): PreparedMemoryBlock = withContext(Dispatchers.IO) {
+        val startNs = System.nanoTime()
+        val dir = diaryDirFor(chatId, type)
+        val manifest = storageManager.loadManifest(dir, type)
+
+        if (manifest.entries.isEmpty()) {
+            val fallbackRaw = storageManager.readFileTextLocked(diaryFileFor(chatId, type)).trim()
+            val boundedFallback = trimTextToTokenBudget(fallbackRaw, MEMORY_READ_BUDGET_TOKENS)
+            val prepMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+            return@withContext PreparedMemoryBlock(
+                memoryText = boundedFallback,
+                loadedClusterIds = emptyList(),
+                loadedClusterCount = 0,
+                charCount = boundedFallback.length,
+                fromCache = false,
+                prepTimeMs = prepMs
+            )
+        }
+
+        val mf = storageManager.manifestFile(dir)
+        val mainFile = diaryFileFor(chatId, type)
+        val maxPrimary = type.maxReadClusters.coerceIn(2, 3)
+
+        // Один вызов поисковика вместо двух: переиспользуем результат и для ключа кэша, и для сборки контекста
+        val searchResult = DiarySearchEngine.search(
+            entries = manifest.entries,
+            bm25IndexFile = storageManager.bm25IndexFile(dir),
+            query = userQuery,
+            maxPrimary = maxPrimary,
+            maxGraphHops = 2,
+            maxLinked = 3
+        )
+        val selectedIds = (searchResult.primaryIds + searchResult.linkedIds).distinct()
+        val clusterIdsKey = selectedIds.joinToString(",")
+
+        val shardStamp = manifest.entries
+            .filter { it.clusterId.uppercase() in selectedIds.map { id -> id.uppercase() }.toSet() }
+            .map { it.filePath }
+            .distinct()
+            .fold(0L) { acc, rel ->
+                val f = File(dir, rel)
+                if (f.exists()) ((acc * 31L) xor (f.lastModified() * 13L + f.length())) else acc
+            }
+        val versionStamp = ((mf.lastModified() * 31L) xor mf.length()) xor
+            ((mainFile.lastModified() * 17L) xor mainFile.length()) xor shardStamp
+
+        val cacheKey = "$chatId:${type.id}"
+
+        synchronized(assembledMemoryCache) {
+            val cached = assembledMemoryCache[cacheKey]
+            if (cached != null && cached.versionStamp == versionStamp && cached.clusterIdsKey == clusterIdsKey) {
+                val prepMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+                return@withContext PreparedMemoryBlock(
+                    memoryText = cached.memoryText,
+                    loadedClusterIds = cached.loadedClusterIds,
+                    loadedClusterCount = cached.loadedClusterIds.size,
+                    charCount = cached.memoryText.length,
+                    fromCache = true,
+                    prepTimeMs = prepMs,
+                    searchTimeMs = searchResult.searchTimeMs
+                )
+            }
+        }
+
+        val resolved = storageManager.resolveContextWithinBudget(
+            diaryDir = dir,
+            type = type,
+            query = userQuery,
+            maxMemoryTokens = MEMORY_READ_BUDGET_TOKENS,
+            maxPrimary = maxPrimary,
+            maxGraphHops = 2,
+            precomputedSearch = searchResult
+        )
+
+        synchronized(assembledMemoryCache) {
+            assembledMemoryCache[cacheKey] = CachedMemoryBlock(
+                versionStamp = versionStamp,
+                clusterIdsKey = clusterIdsKey,
+                memoryText = resolved.memoryText,
+                loadedClusterIds = resolved.loadedClusterIds
+            )
+        }
+
+        val prepMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+        PreparedMemoryBlock(
+            memoryText = resolved.memoryText,
+            loadedClusterIds = resolved.loadedClusterIds,
+            loadedClusterCount = resolved.loadedClusterIds.size,
+            charCount = resolved.memoryText.length,
+            fromCache = false,
+            prepTimeMs = prepMs,
+            searchTimeMs = resolved.searchTimeMs
+        )
+    }
+
+    suspend fun readContextForPrompt(
+        chatId: String,
+        type: DiaryType,
+        userQuery: String
+    ): String = prepareMemoryBlock(chatId, type, userQuery).memoryText
+
+    /**
+     * Строит строгий JSON-промпт для фоновой консолидации памяти раз в N сообщений
+     * (только дельта последних сообщений + компактный `#IDX` с путями к файлам + затронутые кластеры),
+     * гарантированно укладываясь в безопасный бюджет под 4096 токенов.
+     */
+    suspend fun buildConsolidationPrompt(
+        chatId: String,
+        primaryType: DiaryType,
+        recentMessages: List<ChatMessage>
+    ): ConsolidationPromptData = withContext(Dispatchers.IO) {
+        val dir = diaryDirFor(chatId, primaryType)
+        val manifest = storageManager.loadManifest(dir, primaryType)
+        val validMessages = recentMessages
+            .filter {
+                (it.sender == Sender.USER || it.sender == Sender.ASSISTANT) &&
+                    (it.text.isNotBlank() || it.attachmentNames.isNotEmpty())
+            }
+            .takeLast(MAX_CONTEXT_MESSAGES)
+
+        val hasAttachmentsInDelta = validMessages.any { it.attachmentNames.isNotEmpty() }
+        val deltaQuery = validMessages.joinToString(" ") { msg ->
+            buildString {
+                if (msg.attachmentNames.isNotEmpty()) {
+                    append(msg.attachmentNames.joinToString(" "))
+                    append(' ')
+                }
+                append(msg.text)
+            }
+        }
+        val touchedIds = storageManager.selectRelevantClusterIds(
+            diaryDir = dir,
+            type = primaryType,
+            manifest = manifest,
+            query = deltaQuery,
+            maxPrimary = 2
+        ).toMutableList()
+        val firstLinked = touchedIds.firstOrNull()?.let { pid ->
+            manifest.entries.firstOrNull { it.clusterId == pid }?.links?.firstOrNull()
+        }
+        if (firstLinked != null && firstLinked !in touchedIds) {
+            touchedIds.add(firstLinked)
+        }
+
+        val touchedClusters = touchedIds.mapNotNull { id ->
+            storageManager.readClusterById(dir, primaryType, manifest, id)
+        }
+
+        val systemInstruction = buildConsolidationSystemInstruction(primaryType)
+        val sysTokens = TokenEstimator.estimateTokens(systemInstruction)
+        val availableUserTokens = (CONSOLIDATION_MAX_INPUT_TOKENS - sysTokens - 48).coerceAtLeast(900)
+
+        // 1. Сначала компактные свежие сообщения (жёстко ограничиваем, чтобы не выходить за CONSOLIDATION_MAX_INPUT_TOKENS)
+        val perMessageSnippetCap = if (hasAttachmentsInDelta) 720 else 420
+        val rawMessagesSection = buildString {
+            appendLine("=== СВЕЖИЕ СООБЩЕНИЯ ===")
+            validMessages.forEach { msg ->
+                val role = if (msg.sender == Sender.USER) "U" else "A"
+                val cleanBody = ResponseSanitizer
+                    .sanitizeAssistantOutput(msg.text, isStreaming = false)
+                    .replace('\n', ' ')
+                    .trim()
+                    .take(perMessageSnippetCap)
+                if (msg.attachmentNames.isNotEmpty()) {
+                    val filesLabel = msg.attachmentNames.joinToString(", ")
+                    appendLine("$role [Файлы: $filesLabel]: $cleanBody")
+                } else {
+                    appendLine("$role: $cleanBody")
+                }
+            }
+        }.trim()
+        val maxMessagesTokens = (availableUserTokens - 260).coerceAtLeast(320)
+        val messagesSection = trimTextToTokenBudget(rawMessagesSection, maxMessagesTokens)
+        val msgTokens = TokenEstimator.estimateTokens(messagesSection)
+
+        var remainingTokens = (availableUserTokens - msgTokens - 48).coerceAtLeast(0)
+
+        // 2. Компактный индекс #IDX с именами файлов и тегами тем
+        val indexHeader = "=== ИНДЕКС КЛАСТЕРОВ (${primaryType.title}) ===\n"
+        val indexRaw = if (manifest.entries.isEmpty()) {
+            "(дневник пуст — создай первый кластер C01)"
+        } else {
+            DiaryManifest.serializeCompactTextIndex(manifest)
+        }
+        val indexBudget = (remainingTokens * 0.55).toInt().coerceAtMost(remainingTokens)
+        val boundedIndex = if (indexBudget >= 48) {
+            trimTextToTokenBudget(indexRaw, indexBudget)
+        } else {
+            "(индекс сокращён под лимит контекста)"
+        }
+        remainingTokens = (remainingTokens - TokenEstimator.estimateTokens(indexHeader + boundedIndex)).coerceAtLeast(0)
+
+        // 3. Тела только затронутых кластеров (если остались токены)
+        val touchedSection = buildString {
+            if (touchedClusters.isNotEmpty() && remainingTokens >= 80) {
+                appendLine("=== ЗАТРОНУТЫЕ КЛАСТЕРЫ ===")
+                for (cluster in touchedClusters) {
+                    val fileLabel = manifest.entries.firstOrNull { it.clusterId == cluster.id }?.filePath
+                        ?: cluster.shardFileName
+                        ?: ClusterStorageManager.MEMORY_DIARY_FILE_NAME
+                    val block = "[${cluster.id} | файл: $fileLabel] ${cluster.title}\n" +
+                        cluster.lines.take(8).joinToString("\n")
+                    if (TokenEstimator.estimateTokens(toString() + "\n" + block) <= remainingTokens) {
+                        appendLine(block)
+                        appendLine()
+                    }
+                }
+            }
+        }.trim()
+
+        val userPrompt = buildString {
+            appendLine(indexHeader.trimEnd())
+            appendLine(boundedIndex)
+            if (touchedSection.isNotEmpty()) {
+                appendLine()
+                appendLine(touchedSection)
+            }
+            appendLine()
+            appendLine(messagesSection)
+            appendLine()
+            append("Верни ТОЛЬКО валидный JSON по схеме {\"ops\": [...]}.")
+        }.trim()
+
+        val estimatedTotal = TokenEstimator.estimatePromptInputTokens(systemInstruction, userPrompt)
+        ConsolidationPromptData(
+            systemInstruction = systemInstruction,
+            userPrompt = userPrompt,
+            estimatedTokens = estimatedTotal
+        )
+    }
+
+    fun buildStrictJsonRetryPrompt(
+        invalidOutput: String,
+        recentMessages: List<ChatMessage>
+    ): String {
+        val tailDialog = recentMessages
+            .filter { (it.sender == Sender.USER || it.sender == Sender.ASSISTANT) && it.text.isNotBlank() }
+            .takeLast(3)
+            .joinToString("\n") { msg ->
+                val who = if (msg.sender == Sender.USER) "U" else "A"
+                "$who: ${msg.text.replace('\n', ' ').trim().take(240)}"
+            }
+        return """
+            Предыдущий ответ не является корректным JSON (${invalidOutput.replace('\n', ' ').take(120)}).
+            Верни СТРОГО только один JSON-объект без Markdown-блоков ``` и пояснений:
+            {"ops":[{"op":"SKIP","skip_reason":"нет новых фактов"}]}
+            или с операциями MERGE / NEW / LINK / REPLACE.
+            Фрагмент диалога:
+            $tailDialog
+        """.trimIndent()
+    }
+
+    fun buildConsolidationSystemInstruction(primaryType: DiaryType): String {
+        val singleFileHint = if (storageManager.isSingleFileMode(primaryType)) {
+            "Режим однофайловый (memory_diary.txt): все кластеры в одном файле, target_shard не требуется, избегай NEW если тему можно объединить в MERGE."
+        } else {
+            "Режим многофайловый: можно указывать осмысленный topic и target_shard (например topics/<slug>.txt или shards/shard_001.txt) и связывать кластеры в разных файлах через LINK."
+        }
+        val importancePolicy = when (primaryType) {
+            DiaryType.FAST, DiaryType.SMART_FAST ->
+                "Пиши ультра-сжатые тезисы; мелкие факты (importance=\"low\") пропускай (SKIP)."
+            DiaryType.DETAILED ->
+                "НЕ пропускай содержательные реплики; фиксируй хронологию, факты и детали максимально подробно."
+            DiaryType.SMART, DiaryType.SMART_EXTENDED ->
+                "important(high) пиши подробно с датами и связями, medium — кратко, low пропускай (кроме прямого запроса «запомни»)."
+            DiaryType.SMART_ULTRA_WIDE, DiaryType.SMART_DETAILED, DiaryType.SMART_UNLIMITED ->
+                "important(high) пиши подробно с датами/связями, medium — кратко, low — минимальным тегом; устаревшее обновляй через REPLACE."
+        }
+        return """
+            Ты — аналитический движок памяти (режим: ${primaryType.title}).
+            Оцени свежие сообщения относительно индекса кластеров и верни ТОЛЬКО валидный JSON без пояснений:
+            {
+              "ops": [
+                {
+                  "op": "SKIP | MERGE | LINK | NEW | REPLACE",
+                  "cluster_id": "C01",
+                  "title": "Название темы",
+                  "topic": "work_1c",
+                  "tags": ["тег1", "тег2"],
+                  "entities": ["1С", "PostgreSQL"],
+                  "aliases": ["1c", "пг"],
+                  "target_shard": "topics/work_1c.txt",
+                  "links": ["C03"],
+                  "replace_target": "старый факт",
+                  "facts": ["[сущность | атрибут: значение | 2026-12 | связи:C03]"],
+                  "importance": "low | medium | high",
+                  "confidence": 0.85,
+                  "date_period": "2026-12",
+                  "skip_reason": "причина для SKIP"
+                }
+              ]
+            }
+            $singleFileHint
+            $importancePolicy
+            Правила:
+            - Формат каждого факта — атомарный и плотный: "[сущность | атрибут: значение | период/дата | связи]" без воды и повторов.
+            - Если новых устойчивых фактов нет (приветствия, болтовня, уточнение без новой сути) -> верни [{"op":"SKIP","skip_reason":"..."}].
+            - Учитывай прикреплённые файлы ([Файлы: ...]) и ответы ассистента о них: ключевые выводы, тему документа, модули, числа и решения фиксируй в дневнике.
+            - Не дублируй существующие в #IDX темы через NEW — используй MERGE по cluster_id. При смене значения используй REPLACE.
+            - Не выдумывай факты: опирайся только на свежие сообщения; язык — русский (термины допустимы как в тексте).
+        """.trimIndent()
+    }
+
+    suspend fun applyConsolidationOps(
+        chatId: String,
+        writeMode: DiaryWriteMode,
+        readType: DiaryType,
+        payload: MemoryOpsPayload,
+        recentMessages: List<ChatMessage>,
+        messagesDelta: Int,
+        promptEstimatedTokens: Int,
+        usedRetry: Boolean
+    ): Result<ConsolidationOutcome> = withContext(Dispatchers.IO) {
+        try {
+            val targetTypes = if (writeMode == DiaryWriteMode.ALL) {
+                DiaryType.entries
+            } else {
+                listOf(readType)
+            }
+
+            var primaryReport: DiaryConsolidationReport? = null
+            targetTypes.forEach { type ->
+                val dir = diaryDirFor(chatId, type)
+                val outcome = storageManager.withDiaryDirLock(dir) {
+                    patchApplier.apply(
+                        diaryDir = dir,
+                        mode = type,
+                        payload = payload,
+                        recentMessages = recentMessages,
+                        messagesDelta = messagesDelta,
+                        promptEstimatedTokens = promptEstimatedTokens,
+                        usedRetry = usedRetry
+                    )
+                }
+                saveLastReport(dir, outcome.report)
+                invalidateLruFor(chatId, type)
+                if (type == readType || primaryReport == null) {
+                    primaryReport = outcome.report
+                }
+            }
+
+            val finalReport = primaryReport ?: DiaryConsolidationReport(
+                promptEstimatedTokens = promptEstimatedTokens,
+                usedRetry = usedRetry
+            )
+            Result.success(
+                ConsolidationOutcome(
+                    state = read(chatId, readType),
+                    report = finalReport
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(
+                Exception("Ошибка консолидации дневников: ${e.localizedMessage ?: e.javaClass.simpleName}")
+            )
+        }
+    }
+
+    suspend fun applyConsolidationFallback(
+        chatId: String,
+        readType: DiaryType,
+        rawOutput: String,
+        reason: String,
+        promptEstimatedTokens: Int,
+        usedRetry: Boolean
+    ): DiaryState = withContext(Dispatchers.IO) {
+        val dir = diaryDirFor(chatId, readType)
+        storageManager.appendFallbackTailLog(dir, rawOutput, reason)
+        val fallbackReport = DiaryConsolidationReport(
+            promptEstimatedTokens = promptEstimatedTokens,
+            usedRetry = usedRetry,
+            fallbackLogged = true,
+            timestampMillis = System.currentTimeMillis()
+        )
+        saveLastReport(dir, fallbackReport)
+        read(chatId, readType)
+    }
+
+    suspend fun verifyDiaryIntegrity(
+        chatId: String,
+        type: DiaryType,
+        repair: Boolean = true
+    ): IntegrityReport = withContext(Dispatchers.IO) {
+        val dir = diaryDirFor(chatId, type)
+        val report = storageManager.verifyIntegrity(dir, type, repair = repair)
+        if (report.repaired) {
+            invalidateLruFor(chatId, type)
+        }
+        report
+    }
+
+    suspend fun reindexDiary(
+        chatId: String,
+        type: DiaryType
+    ): DiaryIndexer.ReindexReport = withContext(Dispatchers.IO) {
+        val dir = diaryDirFor(chatId, type)
+        val report = storageManager.reindexAll(dir, type)
+        invalidateLruFor(chatId, type)
+        report
+    }
+
+    suspend fun readDiaryFile(
+        chatId: String,
+        type: DiaryType,
+        relativePath: String
+    ): String = withContext(Dispatchers.IO) {
+        storageManager.readRelativeTxtFile(diaryDirFor(chatId, type), relativePath)
+    }
+
+    suspend fun saveManualDiaryFile(
+        chatId: String,
+        type: DiaryType,
+        relativePath: String,
+        newContent: String
+    ): Result<DiaryState> = withContext(Dispatchers.IO) {
+        val dir = diaryDirFor(chatId, type)
+        storageManager.saveManualTxtFile(dir, type, relativePath, newContent).map {
+            invalidateLruFor(chatId, type)
+            read(chatId, type, preferredSelectedFile = relativePath)
+        }
+    }
+
+    suspend fun moveClusterToFile(
+        chatId: String,
+        type: DiaryType,
+        clusterId: String,
+        targetFilePath: String,
+        newTier: ClusterTier = ClusterTier.WARM
+    ): Result<DiaryState> = withContext(Dispatchers.IO) {
+        val dir = diaryDirFor(chatId, type)
+        storageManager.moveClusterToFile(dir, type, clusterId, targetFilePath, newTier).map {
+            invalidateLruFor(chatId, type)
+            read(chatId, type, preferredSelectedFile = targetFilePath)
+        }
+    }
+
+    suspend fun exportDiaryBundle(chatId: String, type: DiaryType): String = withContext(Dispatchers.IO) {
+        storageManager.buildExportBundle(diaryDirFor(chatId, type), type)
+    }
+
+    suspend fun clearChatDiary(chatId: String, type: DiaryType): DiaryState = withContext(Dispatchers.IO) {
+        val dir = diaryDirFor(chatId, type)
+        storageManager.clearDiary(dir)
+        invalidateLruFor(chatId, type)
+        read(chatId, type)
+    }
+
+    /**
+     * Обратная совместимость: если в `patchResponse` пришёл JSON-контракт — делегирует в `patchApplier`,
+     * иначе разбирает текстовый формат `[PATCH Cxx]`.
+     */
+    suspend fun applyPatchToTargets(
+        chatId: String,
+        writeMode: DiaryWriteMode,
+        readType: DiaryType,
+        patchResponse: String,
+        recentMessages: List<ChatMessage>,
+        messagesDelta: Int
+    ): Result<DiaryState> {
+        val jsonParsed = MemoryOpsJsonParser.parse(patchResponse)
+        if (jsonParsed.isSuccess) {
+            return applyConsolidationOps(
+                chatId = chatId,
+                writeMode = writeMode,
+                readType = readType,
+                payload = jsonParsed.getOrThrow(),
+                recentMessages = recentMessages,
+                messagesDelta = messagesDelta,
+                promptEstimatedTokens = 0,
+                usedRetry = false
+            ).map { it.state }
+        }
+
+        return withContext(Dispatchers.IO) {
+            try {
+                val ops = DiaryCodec.parsePatchOperations(patchResponse)
+                val targetTypes = if (writeMode == DiaryWriteMode.ALL) {
+                    DiaryType.entries
+                } else {
+                    listOf(readType)
+                }
+
+                targetTypes.forEach { type ->
+                    val dir = diaryDirFor(chatId, type)
+                    storageManager.withDiaryDirLock(dir) {
+                        val manifest = storageManager.loadManifest(dir, type)
+                        val existingClusters = storageManager.hydrateAllClusters(dir, type, manifest)
+                        val existingDoc = DiaryDocument(
+                            mode = type,
+                            processedMessages = manifest.processedMessages,
+                            updatedDate = manifest.updatedAtIso,
+                            clusters = existingClusters
+                        )
+                        val patchResult = if (ops.isNotEmpty()) {
+                            DiaryCodec.applyPatchWithDirtyIds(existingDoc, ops, type, messagesDelta)
+                        } else {
+                            DiaryPatchResult(
+                                document = existingDoc.copy(
+                                    mode = type,
+                                    processedMessages = existingDoc.processedMessages + messagesDelta,
+                                    updatedDate = DiaryCodec.todayIso()
+                                ),
+                                dirtyClusterIds = emptySet()
+                            )
+                        }
+
+                        val updatedMap = patchResult.document.clusters.associate { cluster ->
+                            val targetPath = cluster.shardFileName ?: storageManager.chooseTargetFilePath(
+                                diaryDir = dir,
+                                type = type,
+                                topic = cluster.domainTag.ifBlank { DiaryCodec.inferDomain(cluster.title) },
+                                requestedShard = null,
+                                existingManifest = manifest
+                            )
+                            cluster.id to cluster.copy(shardFileName = targetPath)
+                        }
+                        storageManager.persistClusterUpdates(
+                            diaryDir = dir,
+                            type = type,
+                            processedMessages = patchResult.document.processedMessages,
+                            updatedClustersById = updatedMap,
+                            existingManifest = manifest,
+                            dirtyClusterIds = patchResult.dirtyClusterIds
+                        )
+                    }
+                    invalidateLruFor(chatId, type)
+                }
+                Result.success(read(chatId, readType))
+            } catch (e: Exception) {
+                Result.failure(
+                    Exception("Ошибка обновления дневников: ${e.localizedMessage ?: e.javaClass.simpleName}")
+                )
+            }
+        }
+    }
+
+    suspend fun buildPatchPrompt(
+        chatId: String,
+        primaryType: DiaryType,
+        recentMessages: List<ChatMessage>
+    ): String = buildConsolidationPrompt(chatId, primaryType, recentMessages).userPrompt
+
+    fun buildDiaryPatchSystemInstruction(primaryType: DiaryType): String =
+        buildConsolidationSystemInstruction(primaryType)
+
+    /**
+     * Максимально статичный системный промпт (для переиспользования KV-префикса локальной модели):
+     * содержит только фиксированные инструкции и статичную роль чата.
+     */
+    fun buildChatSystemInstruction(
+        rolePrompt: String = "",
+        attachedFileNames: List<String> = emptyList()
+    ): String {
+        val cleanRole = rolePrompt.trim()
+        val fileHint = if (attachedFileNames.isNotEmpty()) {
+            val joined = attachedFileNames.distinct().take(5).joinToString(", ")
+            "\nАктивные файлы беседы: $joined. Фразы «что в файле?», «в файле», «этот документ», «в таблице» относятся к расшифрованному содержимому этих файлов."
+        } else {
+            ""
+        }
+        return if (cleanRole.isNotEmpty()) {
+            """
+                $cleanRole
+                Отвечай на русском языке, используй аккуратный Markdown. Опирайся на контекст памяти, беседы и расшифрованный текст прикреплённых файлов.
+                Если пользователь спрашивает «что в файле?» или ссылается на «файл»/«документ», отвечай по прикреплённому расшифрованному файлу.
+                Никогда не выводи и не цитируй служебные метки [ПАМЯТЬ], [/ПАМЯТЬ], [СВОДКА ПО ДОКУМЕНТУ] или [#IDX] в ответе.$fileHint
+            """.trimIndent()
+        } else {
+            STATIC_SYSTEM_PROMPT + fileHint
+        }
+    }
+
+    fun formatAttachmentsForPrompt(
+        attachments: List<AttachedFileDraft>,
+        maxTotalChars: Int = MAX_ATTACHMENTS_PROMPT_CHARS
+    ): String {
+        if (attachments.isEmpty()) return ""
+        val sb = StringBuilder()
+        var remaining = maxTotalChars
+        for (doc in attachments) {
+            if (remaining <= 80) break
+            val header = "--- Файл: ${doc.fileName} ---\n"
+            val bodyBudget = (remaining - header.length - 2).coerceAtLeast(0)
+            if (bodyBudget <= 0) break
+            val cleanBody = doc.extractedText.trim()
+            val body = if (cleanBody.length > bodyBudget) {
+                cleanBody.take(bodyBudget).trimEnd() + "\n[...содержимое сокращено под лимит контекста...]"
+            } else {
+                cleanBody
+            }
+            sb.append(header)
+            sb.appendLine(body)
+            sb.appendLine()
+            remaining -= header.length + body.length + 2
+        }
+        return sb.toString().trim()
+    }
+
+    fun buildChatUserMessage(
+        recentMessages: List<ChatMessage>,
+        newUserMessage: String,
+        memoryBlock: String = "",
+        attachmentsBlock: String = "",
+        attachmentNames: List<String> = emptyList()
+    ): String {
+        val validHistory = recentMessages
+            .filter { it.sender == Sender.USER || it.sender == Sender.ASSISTANT }
+            .takeLast(MAX_CONTEXT_MESSAGES)
+
+        val cleanMemory = ResponseSanitizer.sanitizeMemoryForPrompt(memoryBlock)
+        val cleanAttachments = attachmentsBlock.trim()
+        val cleanRequest = newUserMessage.trim()
+        if (validHistory.isEmpty() && cleanMemory.isEmpty() && cleanAttachments.isEmpty()) {
+            return cleanRequest
+        }
+
+        val sb = StringBuilder()
+        if (cleanMemory.isNotEmpty()) {
+            sb.appendLine("Контекст памяти (служебно, не цитируй эти строки и не выводи слово [ПАМЯТЬ] в ответе):")
+            sb.appendLine(cleanMemory)
+            sb.appendLine()
+        }
+        if (validHistory.isNotEmpty()) {
+            sb.appendLine("Контекст:")
+            for (msg in validHistory) {
+                val role = if (msg.sender == Sender.USER) "U" else "A"
+                val cleanMsgText = ResponseSanitizer.sanitizeAssistantOutput(msg.text, isStreaming = false)
+                val filesTag = if (msg.attachmentNames.isNotEmpty()) {
+                    "[Прикреплённый файл: ${msg.attachmentNames.joinToString(", ")}] "
+                } else ""
+                sb.appendLine("$role: $filesTag$cleanMsgText".trimEnd())
+            }
+            sb.appendLine()
+        }
+        if (cleanAttachments.isNotEmpty()) {
+            val namesLabel = attachmentNames.distinct().take(6).joinToString(", ")
+            if (namesLabel.isNotEmpty()) {
+                sb.appendLine("[ПРИКРЕПЛЁННЫЕ ФАЙЛЫ: $namesLabel]")
+            } else {
+                sb.appendLine("[ПРИКРЕПЛЁННЫЕ ФАЙЛЫ]")
+            }
+            sb.appendLine("Ниже приведён расшифрованный текст прикреплённого файла(ов). Когда пользователь пишет «в файле», «этот файл», «что в файле?» — он имеет в виду именно этот документ.")
+            sb.appendLine(cleanAttachments)
+            sb.appendLine("[/ПРИКРЕПЛЁННЫЕ ФАЙЛЫ]")
+            sb.appendLine()
+        }
+        sb.append("Запрос: $cleanRequest")
+        return sb.toString().trim()
+    }
+
+    suspend fun consumeLegacyDiaryIfExists(): String? = withContext(Dispatchers.IO) {
+        try {
+            if (!legacyDiaryFile.exists() || !legacyDiaryFile.isFile) return@withContext null
+            val content = legacyDiaryFile.readText(Charsets.UTF_8).trim()
+            legacyDiaryFile.delete()
+            content.takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun trimTextToTokenBudget(text: String, maxTokens: Int): String {
+        if (text.isBlank()) return ""
+        if (TokenEstimator.estimateTokens(text) <= maxTokens) return text
+        val lines = text.lines()
+        val sb = StringBuilder()
+        for (line in lines) {
+            val cand = if (sb.isEmpty()) line else "$sb\n$line"
+            if (TokenEstimator.estimateTokens(cand) <= maxTokens) {
+                if (sb.isNotEmpty()) sb.append('\n')
+                sb.append(line)
+            } else {
+                break
+            }
+        }
+        if (sb.isEmpty()) {
+            return text.take((maxTokens * 2).coerceAtLeast(80))
+        }
+        return sb.toString()
+    }
+
+    private fun saveLastReport(diaryDir: File, report: DiaryConsolidationReport) {
+        val json = JSONObject().apply {
+            put("mergeCount", report.mergeCount)
+            put("newCount", report.newCount)
+            put("linkCount", report.linkCount)
+            put("replaceCount", report.replaceCount)
+            put("skipCount", report.skipCount)
+            put("deduplicatedNewToMergeCount", report.deduplicatedNewToMergeCount)
+            put("droppedByConfidenceCount", report.droppedByConfidenceCount)
+            put("droppedByImportanceCount", report.droppedByImportanceCount)
+            put("touchedFilesCount", report.touchedFilesCount)
+            put("touchedFilePaths", JSONArray(report.touchedFilePaths))
+            put("promptEstimatedTokens", report.promptEstimatedTokens)
+            put("usedRetry", report.usedRetry)
+            put("fallbackLogged", report.fallbackLogged)
+            put("timestampMillis", report.timestampMillis)
+        }.toString(2)
+        storageManager.writeAtomicText(File(diaryDir, LAST_REPORT_FILE_NAME), json)
+    }
+
+    private fun readLastReport(diaryDir: File): DiaryConsolidationReport? {
+        val file = File(diaryDir, LAST_REPORT_FILE_NAME)
+        val raw = storageManager.readFileTextLocked(file)
+        if (raw.isBlank()) return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            val arr = obj.optJSONArray("touchedFilePaths") ?: JSONArray()
+            val paths = List(arr.length()) { idx -> arr.optString(idx, "") }.filter { it.isNotBlank() }
+            DiaryConsolidationReport(
+                mergeCount = obj.optInt("mergeCount", 0),
+                newCount = obj.optInt("newCount", 0),
+                linkCount = obj.optInt("linkCount", 0),
+                replaceCount = obj.optInt("replaceCount", 0),
+                skipCount = obj.optInt("skipCount", 0),
+                deduplicatedNewToMergeCount = obj.optInt("deduplicatedNewToMergeCount", 0),
+                droppedByConfidenceCount = obj.optInt("droppedByConfidenceCount", 0),
+                droppedByImportanceCount = obj.optInt("droppedByImportanceCount", 0),
+                touchedFilesCount = obj.optInt("touchedFilesCount", paths.size),
+                touchedFilePaths = paths,
+                promptEstimatedTokens = obj.optInt("promptEstimatedTokens", 0),
+                usedRetry = obj.optBoolean("usedRetry", false),
+                fallbackLogged = obj.optBoolean("fallbackLogged", false),
+                timestampMillis = obj.optLong("timestampMillis", 0L)
+            )
+        }.getOrNull()
+    }
+
+    private fun invalidateLruFor(chatId: String, type: DiaryType) {
+        invalidateCachesFor(chatId, type, dirtyClusterIds = null)
+    }
+
+    private fun invalidateCachesFor(
+        chatId: String,
+        type: DiaryType,
+        dirtyClusterIds: Set<String>?
+    ) {
+        val cacheKey = "$chatId:${type.id}"
+        synchronized(assembledMemoryCache) {
+            assembledMemoryCache.remove(cacheKey)
+        }
+    }
+
+    companion object {
+        const val CHATS_DIR_NAME = "chats"
+        const val DIARIES_DIR_NAME = "diaries"
+        const val DIARY_FILE_NAME = "diary.txt"
+        const val TOPICS_DIR_NAME = "topics"
+        const val SHARDS_DIR_NAME = "shards"
+        const val INDEX_FILE_NAME = "index.json"
+        const val LAST_REPORT_FILE_NAME = "last_report.json"
+        const val MAX_CONTEXT_MESSAGES = 6
+        internal const val MEMORY_READ_BUDGET_TOKENS = 1_050
+        private const val CONSOLIDATION_MAX_INPUT_TOKENS = 2_900
+        private const val MAX_ASSEMBLED_CACHE = 24
+        private const val MAX_ATTACHMENTS_PROMPT_CHARS = 8_000
+        private const val STATIC_SYSTEM_PROMPT =
+            "Ты — точный локальный ассистент. Отвечай на русском языке, используй аккуратный Markdown. " +
+                "Опирайся на контекст памяти, беседы и расшифрованный текст прикреплённых файлов. " +
+                "Если пользователь спрашивает «что в файле?» или упоминает «файл»/«документ»/«таблицу», он имеет в виду прикреплённый расшифрованный документ. " +
+                "Никогда не выводи и не цитируй служебные метки [ПАМЯТЬ], [/ПАМЯТЬ], [СВОДКА ПО ДОКУМЕНТУ] или [#IDX] в ответе."
+    }
+}
