@@ -138,8 +138,11 @@ class DiagnosticsLogStoreTest {
                 answerChars = 0,
                 effectiveMaxOut = 1840,
                 stopReason = "max_tokens (unclosed_thought)",
-                maxNumTokens = 6144,
-                isLoadTimeCached = true
+                maxNumTokens = 4096,
+                isLoadTimeCached = true,
+                requestedMaxNumTokens = 6144,
+                actualMaxNumTokens = 4096,
+                contextFallbackReason = "GPU init failed при maxNumTokens=6144: OOM — откат на 4096"
             )
         )
 
@@ -150,14 +153,15 @@ class DiagnosticsLogStoreTest {
         assertTrue(allText.contains("actualPrimaryBackend: CPU (fallback, запрошено: GPU)"))
         assertTrue(allText.contains("NPU: unavailable (no libs)"))
         assertTrue(allText.contains("loadTimeMs: 950 (cached)"))
-        assertTrue(allText.contains("maxNumTokens: 6144 | effectiveMaxOut: 1840 | stopReason: max_tokens (unclosed_thought)"))
+        assertTrue(allText.contains("requestedMaxNumTokens: 6144 | actualMaxNumTokens: 4096 | effectiveMaxOut: 1840 | stopReason: max_tokens (unclosed_thought)"))
+        assertTrue(allText.contains("contextFallbackReason: GPU init failed при maxNumTokens=6144: OOM — откат на 4096"))
         assertTrue(allText.contains("thoughtChars: 1450 | answerChars: 0 | rawOutputLength: 250"))
         assertTrue(allText.contains("ttftMs: 1200 | totalTimeMs: 3400 | tokensPerSec: 5.5 | uiFlushCount: 12"))
         assertTrue(allText.contains("Причина отката GPU: OpenCL library not available"))
         assertTrue(allText.contains("Режим Gemma 4: thinking"))
         assertTrue(allText.contains("sys=420 симв. (~180 т.)"))
         assertTrue(allText.contains("user/ctx=900 симв. (~390 т.)"))
-        assertTrue(allText.contains("estInput=~626 / 6144 т."))
+        assertTrue(allText.contains("estInput=~626 / 4096 т."))
 
         val errorsOnly = ring.formatAllForClipboard(onlyErrors = true)
         assertFalse(errorsOnly.contains("Engine initialized"))
@@ -337,9 +341,9 @@ class DiagnosticsLogStoreTest {
 
     @Test
     fun dynamicMaxOutputTokensSeparatesSimpleAndThinkingAndRespectsRemainingBudget() {
-        // При свободном бюджете simple ограничивается 1024, thinking — 2048
+        // При свободном бюджете simple ограничивается 1536, thinking — 2560
         assertEquals(
-            1024,
+            1536,
             TokenEstimator.computeDynamicMaxOutputTokens(
                 maxNumTokens = 4096,
                 estInputTokens = 1000,
@@ -347,7 +351,7 @@ class DiagnosticsLogStoreTest {
             )
         )
         assertEquals(
-            2048,
+            2560,
             TokenEstimator.computeDynamicMaxOutputTokens(
                 maxNumTokens = 4096,
                 estInputTokens = 1000,
@@ -372,9 +376,9 @@ class DiagnosticsLogStoreTest {
                 thinkingEnabled = true
             )
         )
-        // Расширенные контексты 6144 / 8192 дают полный потолок 2048 даже на длинном входе
+        // Расширенные контексты 6144 / 8192 дают полный потолок 2560 / 1536 даже на длинном входе
         assertEquals(
-            2048,
+            2560,
             TokenEstimator.computeDynamicMaxOutputTokens(
                 maxNumTokens = 6144,
                 estInputTokens = 3000,
@@ -382,7 +386,7 @@ class DiagnosticsLogStoreTest {
             )
         )
         assertEquals(
-            1024,
+            1536,
             TokenEstimator.computeDynamicMaxOutputTokens(
                 maxNumTokens = 8192,
                 estInputTokens = 3000,

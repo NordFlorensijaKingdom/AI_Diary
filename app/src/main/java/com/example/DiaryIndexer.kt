@@ -80,6 +80,22 @@ class DiaryIndexer(
         val existingManifest = storageManager.loadManifest(diaryDir, type)
         val discoveredClusters = LinkedHashMap<String, DiaryCluster>()
         val shardPaths = linkedSetOf<String>()
+        var recoveredProcessedMessages = existingManifest.processedMessages
+
+        // Восстанавливаем счётчик обработанных сообщений из #META текстового индекса и резервных файлов,
+        // даже если manifest.json отсутствует или повреждён
+        listOf(
+            storageManager.textIndexFile(diaryDir),
+            storageManager.singleDiaryFile(diaryDir),
+            storageManager.legacyDiaryFile(diaryDir)
+        ).forEach { metaFile ->
+            if (metaFile.exists() && metaFile.isFile) {
+                val metaDoc = runCatching { DiaryCodec.parseIndexOnly(metaFile, type) }.getOrNull()
+                if (metaDoc != null && metaDoc.processedMessages > recoveredProcessedMessages) {
+                    recoveredProcessedMessages = metaDoc.processedMessages
+                }
+            }
+        }
 
         diaryDir.walkTopDown()
             .filter { it.isFile && it.extension.equals("txt", ignoreCase = true) }
@@ -94,6 +110,9 @@ class DiaryIndexer(
                 val text = storageManager.readFileTextLocked(file)
                 if (text.isBlank()) return@forEach
                 val doc = DiaryCodec.parseDocument(text, type)
+                if (doc.processedMessages > recoveredProcessedMessages) {
+                    recoveredProcessedMessages = doc.processedMessages
+                }
                 if (doc.clusters.isNotEmpty()) {
                     shardPaths.add(rel)
                     doc.clusters.forEach { cluster ->
@@ -123,7 +142,7 @@ class DiaryIndexer(
         val rebuiltManifest = DiaryManifestData(
             version = 3,
             mode = type,
-            processedMessages = existingManifest.processedMessages,
+            processedMessages = recoveredProcessedMessages,
             updatedAtIso = DiaryCodec.todayIso(),
             entries = rebuiltEntries
         )

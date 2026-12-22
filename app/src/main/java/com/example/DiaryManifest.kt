@@ -3,6 +3,9 @@ package com.example
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 
 data class ManifestClusterEntry(
     val clusterId: String,
@@ -95,6 +98,13 @@ object DiaryManifest {
                     val links = readJsonStringArray(obj.optJSONArray("links"))
                         .map { it.uppercase() }
                         .distinct()
+                    val entryUpdatedIso = obj.optString("updated_at_iso", updatedIso)
+                    val rawMillis = obj.optLong("updated_at", 0L)
+                    val resolvedMillis = if (rawMillis > 0L) {
+                        rawMillis
+                    } else {
+                        parseIsoToMillis(entryUpdatedIso).takeIf { it > 0L } ?: System.currentTimeMillis()
+                    }
                     add(
                         ManifestClusterEntry(
                             clusterId = id,
@@ -105,8 +115,8 @@ object DiaryManifest {
                             links = links,
                             approxTokens = obj.optInt("approx_tokens", 48),
                             tier = ClusterTier.fromId(obj.optString("tier", "hot")),
-                            updatedAtMillis = obj.optLong("updated_at", System.currentTimeMillis()),
-                            updatedAtIso = obj.optString("updated_at_iso", updatedIso),
+                            updatedAtMillis = resolvedMillis,
+                            updatedAtIso = entryUpdatedIso,
                             factCount = obj.optInt("fact_count", 0),
                             entities = entities,
                             aliases = aliases
@@ -174,9 +184,10 @@ object DiaryManifest {
                     title = topic,
                     tags = aliases.take(6),
                     links = links,
+                    // TSV не хранит текст кластера: используем лёгкую дисплейную эвристику до полной гидратации
                     approxTokens = (factCount * 22).coerceAtLeast(32),
                     tier = tier,
-                    updatedAtMillis = 0L,
+                    updatedAtMillis = parseIsoToMillis(updatedIso),
                     updatedAtIso = updatedIso,
                     factCount = factCount,
                     entities = entities,
@@ -264,6 +275,29 @@ object DiaryManifest {
             }
         }
         return sb.toString()
+    }
+
+    fun parseIsoToMillis(iso: String): Long {
+        val clean = iso.trim()
+        if (clean.isEmpty()) return 0L
+        val patterns = arrayOf(
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss",
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy-MM-dd",
+            "yyyy-MM"
+        )
+        for (pattern in patterns) {
+            val parsed = runCatching {
+                SimpleDateFormat(pattern, Locale.US).apply {
+                    isLenient = false
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }.parse(clean)?.time
+            }.getOrNull()
+            if (parsed != null && parsed > 0L) return parsed
+        }
+        return 0L
     }
 
     fun readManifestFile(file: File, fallbackMode: DiaryType): DiaryManifestData? {

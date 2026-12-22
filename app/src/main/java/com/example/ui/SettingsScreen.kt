@@ -345,11 +345,43 @@ fun SettingsScreen(
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         Spacer(Modifier.height(12.dp))
 
-                        Text(
-                            text = stringResource(R.string.settings_max_tokens_title),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = stringResource(R.string.settings_max_tokens_title),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            val hasCtxFallback = !uiState.contextFallbackReason.isNullOrBlank()
+                            Surface(
+                                color = if (hasCtxFallback) {
+                                    MaterialTheme.colorScheme.errorContainer
+                                } else {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.testTag("settings_active_max_tokens_badge")
+                            ) {
+                                Text(
+                                    text = if (hasCtxFallback) {
+                                        "${uiState.activeMaxNumTokens} (откат ← ${uiState.requestedMaxNumTokens})"
+                                    } else {
+                                        "Активно: ${uiState.activeMaxNumTokens}"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (hasCtxFallback) {
+                                        MaterialTheme.colorScheme.onErrorContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    },
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
                         Spacer(Modifier.height(4.dp))
                         Text(
                             text = stringResource(R.string.settings_max_tokens_subtitle),
@@ -417,6 +449,23 @@ fun SettingsScreen(
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
                                     }
+                                )
+                            }
+                        }
+                        if (!uiState.contextFallbackReason.isNullOrBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("settings_context_fallback_reason")
+                            ) {
+                                Text(
+                                    text = "contextFallbackReason: ${uiState.contextFallbackReason}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                 )
                             }
                         }

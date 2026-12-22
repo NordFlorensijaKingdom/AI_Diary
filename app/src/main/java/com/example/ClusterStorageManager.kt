@@ -92,10 +92,19 @@ class ClusterStorageManager(
 
         val tsvEntries = DiaryManifest.readTsvFile(tsvIndexFile(diaryDir), type)
         if (tsvEntries.isNotEmpty()) {
+            var recoveredMsgs = 0
+            listOf(textIndexFile(diaryDir), singleDiaryFile(diaryDir), legacyDiaryFile(diaryDir)).forEach { metaFile ->
+                if (metaFile.exists() && metaFile.isFile) {
+                    val metaDoc = runCatching { DiaryCodec.parseIndexOnly(metaFile, type) }.getOrNull()
+                    if (metaDoc != null && metaDoc.processedMessages > recoveredMsgs) {
+                        recoveredMsgs = metaDoc.processedMessages
+                    }
+                }
+            }
             return DiaryManifestData(
                 version = 3,
                 mode = type,
-                processedMessages = 0,
+                processedMessages = recoveredMsgs,
                 updatedAtIso = tsvEntries.maxOfOrNull { it.updatedAtIso } ?: DiaryCodec.todayIso(),
                 entries = tsvEntries
             )
@@ -1036,13 +1045,19 @@ class ClusterStorageManager(
         return null
     }
 
-    private fun resolveSafeFile(diaryDir: File, relativePath: String): File? {
+    internal fun resolveSafeFile(diaryDir: File, relativePath: String): File? {
         val clean = relativePath.trim().replace('\\', '/')
-        if (clean.isEmpty() || clean.startsWith("/") || clean.contains("..")) return null
+        if (clean.isEmpty() || clean.contains('\u0000') || clean.startsWith("/") || clean.contains("..")) return null
         val dirCanonical = runCatching { diaryDir.canonicalFile }.getOrElse { diaryDir.absoluteFile }
         val candidate = File(dirCanonical, clean)
         val candCanonical = runCatching { candidate.canonicalFile }.getOrElse { candidate.absoluteFile }
-        return if (candCanonical.path.startsWith(dirCanonical.path)) candCanonical else null
+        val dirPath = dirCanonical.path
+        val dirPrefix = if (dirPath.endsWith(File.separator)) dirPath else dirPath + File.separator
+        return if (candCanonical.path == dirPath || candCanonical.path.startsWith(dirPrefix)) {
+            candCanonical
+        } else {
+            null
+        }
     }
 
     private fun relativePath(root: File, file: File): String {

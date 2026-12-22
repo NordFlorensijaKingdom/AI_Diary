@@ -68,6 +68,8 @@ class ChatViewModel(
             themeMode = ThemeMode.fromId(prefs.getString(KEY_THEME_MODE, ThemeMode.SYSTEM.id)),
             backendPreference = llmManager.getBackendPreference(),
             maxNumTokensPreference = llmManager.getMaxNumTokensPreference(),
+            requestedMaxNumTokens = llmManager.getMaxNumTokensPreference(),
+            activeMaxNumTokens = llmManager.getMaxNumTokensPreference(),
             autoUpdateThreshold = normalizeThreshold(
                 prefs.getInt(KEY_AUTO_UPDATE_THRESHOLD, DEFAULT_AUTO_UPDATE_THRESHOLD)
             ),
@@ -209,7 +211,13 @@ class ChatViewModel(
         val current = _uiState.value
         if (current.maxNumTokensPreference == normalized) return
         llmManager.setMaxNumTokensPreference(normalized)
-        _uiState.update { it.copy(maxNumTokensPreference = normalized) }
+        _uiState.update {
+            it.copy(
+                maxNumTokensPreference = normalized,
+                requestedMaxNumTokens = normalized,
+                contextFallbackReason = null
+            )
+        }
 
         val readyState = current.modelState as? ModelState.Ready
         if (readyState != null && !isModelSwitching) {
@@ -811,11 +819,19 @@ class ChatViewModel(
                 llmManager.syncThinkingForLoadedModel(effectiveThinking)
                 val activeBackend = llmManager.getActiveBackendName()
                 val activeFallback = llmManager.isActiveBackendFallback()
+                val requestedMaxTokens = llmManager.getLastRequestedMaxNumTokens()
+                val actualMaxTokens = llmManager.getEffectiveMaxNumTokens()
+                val contextFallbackReason = llmManager.getLastContextFallbackReason()
+                val hasContextFallback = !contextFallbackReason.isNullOrBlank()
                 _uiState.update {
                     it.copy(
                         installedModels = installed,
                         modelRoleBadges = roleBadges,
                         thinkingEnabled = effectiveThinking,
+                        maxNumTokensPreference = actualMaxTokens,
+                        requestedMaxNumTokens = requestedMaxTokens,
+                        activeMaxNumTokens = actualMaxTokens,
+                        contextFallbackReason = contextFallbackReason,
                         activeBackendName = activeBackend,
                         activeBackendIsFallback = activeFallback,
                         modelState = ModelState.Ready(
@@ -823,10 +839,15 @@ class ChatViewModel(
                             filePath = savedInfo.path,
                             fileSizeBytes = savedInfo.sizeBytes
                         ),
-                        userNotice = if (activeFallback) {
-                            "Модель загружена на CPU (откат с ${it.backendPreference.label})"
-                        } else {
-                            appContext.getString(R.string.model_load_success)
+                        userNotice = when {
+                            hasContextFallback && activeFallback ->
+                                "Контекст $requestedMaxTokens не запустился — откат на $actualMaxTokens (CPU)"
+                            hasContextFallback ->
+                                "Контекст $requestedMaxTokens не запустился — откат на $actualMaxTokens"
+                            activeFallback ->
+                                "Модель загружена на CPU (откат с ${it.backendPreference.label})"
+                            else ->
+                                appContext.getString(R.string.model_load_success)
                         },
                         isErrorNotice = false
                     )

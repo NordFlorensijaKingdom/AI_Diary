@@ -16,7 +16,8 @@ class MemoryPatchApplier(
     data class ApplyOutcome(
         val manifest: DiaryManifestData,
         val report: DiaryConsolidationReport,
-        val touchedFiles: List<String>
+        val touchedFiles: List<String>,
+        val dirtyClusterIds: Set<String> = emptySet()
     )
 
     fun confidenceThresholdFor(mode: DiaryType): Double = when (mode) {
@@ -439,7 +440,8 @@ class MemoryPatchApplier(
         return ApplyOutcome(
             manifest = savedManifest,
             report = report,
-            touchedFiles = touchedFiles
+            touchedFiles = touchedFiles,
+            dirtyClusterIds = dirtyClusterIds.toSet()
         )
     }
 

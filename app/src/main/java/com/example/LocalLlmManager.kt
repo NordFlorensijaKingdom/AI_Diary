@@ -263,6 +263,8 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
     @Volatile private var thinkingEnabled: Boolean = false
     @Volatile private var loadedWithBackendPref: LlmBackendPreference? = null
     @Volatile private var loadedWithMaxNumTokens: Int = TokenEstimator.MAX_CONTEXT_TOKENS
+    @Volatile private var lastRequestedMaxNumTokens: Int = TokenEstimator.MAX_CONTEXT_TOKENS
+    @Volatile private var lastContextFallbackReason: String? = null
     @Volatile private var requestedBackendName: String = LlmBackendPreference.AUTO.label
     @Volatile private var actualBackendName: String = BACKEND_CPU
     @Volatile private var isBackendFallback: Boolean = false
@@ -295,6 +297,10 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
 
     override fun getEffectiveMaxNumTokens(): Int =
         if (isReady()) loadedWithMaxNumTokens else getMaxNumTokensPreference()
+
+    fun getLastRequestedMaxNumTokens(): Int = lastRequestedMaxNumTokens
+
+    fun getLastContextFallbackReason(): String? = lastContextFallbackReason
 
     override fun getActiveEffectiveThinking(): Boolean = isThinkingEnabled()
 
@@ -820,8 +826,13 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 // Выделенная папка кеша LiteRT-LM (чтобы не конфликтовать со старыми версиями)
                 val cacheDir = File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
                 val loadStartNs = System.nanoTime()
+                val requestedMaxNumTokens = targetMaxNumTokens
+                var actualMaxNumTokens = targetMaxNumTokens
+                var contextFallbackReason: String? = null
                 requestedBackendName = backendPref.label
                 lastGpuFallbackReason = null
+                lastRequestedMaxNumTokens = requestedMaxNumTokens
+                lastContextFallbackReason = null
                 var resolvedBackendName = BACKEND_CPU
                 var fallbackUsed = false
                 var gpuFailureReason: String? = null
@@ -836,9 +847,31 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                     backendPref == LlmBackendPreference.CPU -> {
                         DiagnosticsLogStore.info(
                             DIAG_TAG,
-                            "Engine init: ${file.name} (backend=CPU, ${npuCheck.statusLine}, maxNumTokens=$targetMaxNumTokens)"
+                            "Engine init: ${file.name} (backend=CPU, ${npuCheck.statusLine}, requestedMaxNumTokens=$requestedMaxNumTokens)"
                         )
-                        buildAndInitializeEngine(targetAbsPath, cacheDir, Backend.CPU(), targetMaxNumTokens)
+                        try {
+                            buildAndInitializeEngine(targetAbsPath, cacheDir, Backend.CPU(), requestedMaxNumTokens)
+                        } catch (cpuError: Throwable) {
+                            if (cpuError is CancellationException ||
+                                cpuError is LinkageError ||
+                                requestedMaxNumTokens <= TokenEstimator.MAX_CONTEXT_TOKENS
+                            ) {
+                                throw cpuError
+                            }
+                            val cpuErrMsg = formatInitError(cpuError)
+                            actualMaxNumTokens = TokenEstimator.MAX_CONTEXT_TOKENS
+                            contextFallbackReason =
+                                "CPU init failed при maxNumTokens=$requestedMaxNumTokens: $cpuErrMsg — откат на ${TokenEstimator.MAX_CONTEXT_TOKENS}"
+                            setMaxNumTokensPreference(TokenEstimator.MAX_CONTEXT_TOKENS)
+                            DiagnosticsLogStore.warn(
+                                DIAG_TAG,
+                                "CPU init failed for ${file.name} с requestedMaxNumTokens=$requestedMaxNumTokens — " +
+                                    "безопасный откат на actualMaxNumTokens=$actualMaxNumTokens · contextFallbackReason=$contextFallbackReason"
+                            )
+                            System.gc()
+                            delay(120L)
+                            buildAndInitializeEngine(targetAbsPath, cacheDir, Backend.CPU(), TokenEstimator.MAX_CONTEXT_TOKENS)
+                        }
                     }
                     heavyGpuBlock != null -> {
                         // Для тяжёлых моделей (например, gemma-4-12B-it) блокируем GPU до нативной инициализации
@@ -847,38 +880,113 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                         gpuFailureReason = heavyGpuBlock
                         DiagnosticsLogStore.warn(
                             DIAG_TAG,
-                            "Engine init: ${file.name} · $heavyGpuBlock · ${npuCheck.statusLine} · maxNumTokens=$targetMaxNumTokens"
+                            "Engine init: ${file.name} · $heavyGpuBlock · ${npuCheck.statusLine} · requestedMaxNumTokens=$requestedMaxNumTokens"
                         )
-                        buildAndInitializeEngine(targetAbsPath, cacheDir, Backend.CPU(), targetMaxNumTokens)
+                        try {
+                            buildAndInitializeEngine(targetAbsPath, cacheDir, Backend.CPU(), requestedMaxNumTokens)
+                        } catch (cpuError: Throwable) {
+                            if (cpuError is CancellationException ||
+                                cpuError is LinkageError ||
+                                requestedMaxNumTokens <= TokenEstimator.MAX_CONTEXT_TOKENS
+                            ) {
+                                throw cpuError
+                            }
+                            val cpuErrMsg = formatInitError(cpuError)
+                            actualMaxNumTokens = TokenEstimator.MAX_CONTEXT_TOKENS
+                            contextFallbackReason =
+                                "CPU init failed при maxNumTokens=$requestedMaxNumTokens: $cpuErrMsg — откат на ${TokenEstimator.MAX_CONTEXT_TOKENS}"
+                            setMaxNumTokensPreference(TokenEstimator.MAX_CONTEXT_TOKENS)
+                            DiagnosticsLogStore.warn(
+                                DIAG_TAG,
+                                "CPU init failed for ${file.name} с requestedMaxNumTokens=$requestedMaxNumTokens — " +
+                                    "безопасный откат на actualMaxNumTokens=$actualMaxNumTokens · contextFallbackReason=$contextFallbackReason"
+                            )
+                            System.gc()
+                            delay(120L)
+                            buildAndInitializeEngine(targetAbsPath, cacheDir, Backend.CPU(), TokenEstimator.MAX_CONTEXT_TOKENS)
+                        }
                     }
                     else -> {
                         // Без NPU-библиотек не тратим время на NPU-фолбэк: сразу запускаем выбранный GPU-режим
                         DiagnosticsLogStore.info(
                             DIAG_TAG,
-                            "Engine init: ${file.name} (requested=$requestedBackendName, target=GPU, ${npuCheck.statusLine}, maxNumTokens=$targetMaxNumTokens)"
+                            "Engine init: ${file.name} (requested=$requestedBackendName, target=GPU, ${npuCheck.statusLine}, requestedMaxNumTokens=$requestedMaxNumTokens)"
                         )
                         try {
-                            val gpuEngine = buildAndInitializeEngine(targetAbsPath, cacheDir, Backend.GPU(), targetMaxNumTokens)
+                            val gpuEngine = buildAndInitializeEngine(targetAbsPath, cacheDir, Backend.GPU(), requestedMaxNumTokens)
                             resolvedBackendName = BACKEND_GPU
                             gpuEngine
                         } catch (gpuError: Throwable) {
                             if (gpuError is CancellationException) throw gpuError
-                            val rawGpuErr = gpuError.localizedMessage ?: gpuError.javaClass.simpleName
-                            val gpuCode = parseStatusCode(rawGpuErr)
-                            gpuFailureReason = if (gpuCode != null) {
-                                "$rawGpuErr (Status Code $gpuCode)"
+                            val gpuErrMsg = formatInitError(gpuError)
+                            if (requestedMaxNumTokens > TokenEstimator.MAX_CONTEXT_TOKENS) {
+                                DiagnosticsLogStore.warn(
+                                    DIAG_TAG,
+                                    "GPU init failed for ${file.name} при requestedMaxNumTokens=$requestedMaxNumTokens ($gpuErrMsg) — " +
+                                        "безопасный откат на maxNumTokens=${TokenEstimator.MAX_CONTEXT_TOKENS} (GPU)"
+                                )
+                                System.gc()
+                                delay(120L)
+                                try {
+                                    val gpu4096Engine = buildAndInitializeEngine(
+                                        targetAbsPath,
+                                        cacheDir,
+                                        Backend.GPU(),
+                                        TokenEstimator.MAX_CONTEXT_TOKENS
+                                    )
+                                    actualMaxNumTokens = TokenEstimator.MAX_CONTEXT_TOKENS
+                                    resolvedBackendName = BACKEND_GPU
+                                    contextFallbackReason =
+                                        "GPU init failed при maxNumTokens=$requestedMaxNumTokens: $gpuErrMsg — откат на ${TokenEstimator.MAX_CONTEXT_TOKENS}"
+                                    setMaxNumTokensPreference(TokenEstimator.MAX_CONTEXT_TOKENS)
+                                    DiagnosticsLogStore.warn(
+                                        DIAG_TAG,
+                                        "Context fallback applied: requestedMaxNumTokens=$requestedMaxNumTokens -> " +
+                                            "actualMaxNumTokens=$actualMaxNumTokens · contextFallbackReason=$contextFallbackReason"
+                                    )
+                                    gpu4096Engine
+                                } catch (gpu4096Error: Throwable) {
+                                    if (gpu4096Error is CancellationException) throw gpu4096Error
+                                    val gpu4096ErrMsg = formatInitError(gpu4096Error)
+                                    actualMaxNumTokens = TokenEstimator.MAX_CONTEXT_TOKENS
+                                    fallbackUsed = true
+                                    resolvedBackendName = BACKEND_CPU
+                                    gpuFailureReason = gpu4096ErrMsg
+                                    contextFallbackReason =
+                                        "GPU init failed при maxNumTokens=$requestedMaxNumTokens ($gpuErrMsg) и при " +
+                                            "${TokenEstimator.MAX_CONTEXT_TOKENS} ($gpu4096ErrMsg) — откат на ${TokenEstimator.MAX_CONTEXT_TOKENS} + CPU"
+                                    setMaxNumTokensPreference(TokenEstimator.MAX_CONTEXT_TOKENS)
+                                    DiagnosticsLogStore.warn(
+                                        DIAG_TAG,
+                                        "GPU init failed for ${file.name} и на ${TokenEstimator.MAX_CONTEXT_TOKENS} — безопасный откат на CPU: " +
+                                            "contextFallbackReason=$contextFallbackReason"
+                                    )
+                                    System.gc()
+                                    delay(120L)
+                                    buildAndInitializeEngine(
+                                        targetAbsPath,
+                                        cacheDir,
+                                        Backend.CPU(),
+                                        TokenEstimator.MAX_CONTEXT_TOKENS
+                                    )
+                                }
                             } else {
-                                rawGpuErr
+                                gpuFailureReason = gpuErrMsg
+                                DiagnosticsLogStore.warn(
+                                    DIAG_TAG,
+                                    "GPU init failed for ${file.name} — безопасный откат на CPU: $gpuFailureReason"
+                                )
+                                System.gc()
+                                delay(120L)
+                                fallbackUsed = true
+                                resolvedBackendName = BACKEND_CPU
+                                buildAndInitializeEngine(
+                                    targetAbsPath,
+                                    cacheDir,
+                                    Backend.CPU(),
+                                    TokenEstimator.MAX_CONTEXT_TOKENS
+                                )
                             }
-                            DiagnosticsLogStore.warn(
-                                DIAG_TAG,
-                                "GPU init failed for ${file.name} — безопасный откат на CPU: $gpuFailureReason"
-                            )
-                            System.gc()
-                            delay(120L)
-                            fallbackUsed = true
-                            resolvedBackendName = BACKEND_CPU
-                            buildAndInitializeEngine(targetAbsPath, cacheDir, Backend.CPU(), targetMaxNumTokens)
                         }
                     }
                 }
@@ -888,7 +996,9 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                     engine = newEngine
                     loadedModelPath = targetAbsPath
                     loadedWithBackendPref = backendPref
-                    loadedWithMaxNumTokens = targetMaxNumTokens
+                    loadedWithMaxNumTokens = actualMaxNumTokens
+                    lastRequestedMaxNumTokens = requestedMaxNumTokens
+                    lastContextFallbackReason = contextFallbackReason
                     actualBackendName = resolvedBackendName
                     isBackendFallback = fallbackUsed
                     lastGpuFallbackReason = gpuFailureReason
@@ -900,7 +1010,9 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                     DIAG_TAG,
                     "Engine ready: ${file.name} · actualPrimaryBackend=$actualBackendName" +
                         (if (isBackendFallback) " (fallback)" else "") +
-                        " · maxNumTokens=$targetMaxNumTokens · ${npuCheck.statusLine} · loadTimeMs=$loadElapsedMs"
+                        " · requestedMaxNumTokens=$requestedMaxNumTokens · actualMaxNumTokens=$actualMaxNumTokens" +
+                        (if (!contextFallbackReason.isNullOrBlank()) " · contextFallbackReason=$contextFallbackReason" else "") +
+                        " · ${npuCheck.statusLine} · loadTimeMs=$loadElapsedMs"
                 )
                 saveModelPath(targetAbsPath, file.name)
 
@@ -949,6 +1061,12 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 Result.failure(Exception(diagnosticMessage))
             }
         }
+    }
+
+    private fun formatInitError(error: Throwable): String {
+        val raw = error.localizedMessage ?: error.javaClass.simpleName
+        val code = parseStatusCode(raw)
+        return if (code != null) "$raw (Status Code $code)" else raw
     }
 
     private fun buildAndInitializeEngine(
@@ -1095,6 +1213,8 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
             val actBackend = actualBackendName
             val fallbackFlag = isBackendFallback
             val fallbackReasonSnapshot = lastGpuFallbackReason
+            val reqMaxNumTokensSnapshot = lastRequestedMaxNumTokens
+            val contextFallbackReasonSnapshot = lastContextFallbackReason
             val npuStatusSnapshot = lastNpuStatus
             val thinkingForRecord: Boolean? = if (isGemma4) effectiveThinking else null
             val (callLoadTimeMs, isLoadTimeCached) = synchronized(nativeStateLock) {
@@ -1146,7 +1266,10 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                         effectiveMaxOut = effectiveMaxOutput,
                         stopReason = stopReason,
                         maxNumTokens = activeMaxNumTokens,
-                        isLoadTimeCached = isLoadTimeCached
+                        isLoadTimeCached = isLoadTimeCached,
+                        requestedMaxNumTokens = reqMaxNumTokensSnapshot,
+                        actualMaxNumTokens = activeMaxNumTokens,
+                        contextFallbackReason = contextFallbackReasonSnapshot
                     )
                 )
             }
@@ -1221,7 +1344,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                             DIAG_TAG,
                             "Session created ($roleLabel): $activeModelId · backend=$actBackend" +
                                 (if (fallbackFlag) " (fallback)" else "") +
-                                " · maxNumTokens=$activeMaxNumTokens" +
+                                " · requestedMaxNumTokens=$reqMaxNumTokensSnapshot · actualMaxNumTokens=$activeMaxNumTokens" +
                                 " · sys=${promptBreakdown.systemPromptChars}ch (~${promptBreakdown.estSystemTokens}t)" +
                                 " · user=${promptBreakdown.userContextChars}ch (~${promptBreakdown.estUserContextTokens}t)" +
                                 " · estInput=${promptBreakdown.estInputTokens}t · effectiveMaxOut=$effectiveMaxOutput" +
@@ -1383,6 +1506,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                         DiagnosticsLogStore.warn(
                             DIAG_TAG,
                             "EmptyOutput ($roleLabel): rawLen=$rawLength thoughtChars=$thoughtChars answerChars=0 " +
+                                "requestedMaxNumTokens=$reqMaxNumTokensSnapshot actualMaxNumTokens=$activeMaxNumTokens " +
                                 "effectiveMaxOut=$effectiveMaxOutput stopReason=$finishReason ttft=${built.metrics.ttftMs}мс"
                         )
                         LlmCallResult.EmptyOutput(
@@ -1407,7 +1531,8 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                             "OK ($roleLabel): $activeModelId · TTFT ${built.metrics.ttftMs}мс · " +
                                 "${String.format(java.util.Locale.US, "%.1f", built.metrics.tokensPerSec)} tok/s · " +
                                 "total=${built.metrics.totalMs}мс · uiFlushCount=${streamBuffer.uiFlushCount} · " +
-                                "maxNumTokens=$activeMaxNumTokens · effectiveMaxOut=$effectiveMaxOutput · " +
+                                "requestedMaxNumTokens=$reqMaxNumTokensSnapshot · actualMaxNumTokens=$activeMaxNumTokens · " +
+                                "effectiveMaxOut=$effectiveMaxOutput · " +
                                 "thoughtChars=$thoughtChars · answerChars=$diagAnswerChars · rawLen=$rawLength · stopReason=$finishReason"
                         )
                         LlmCallResult.Success(

@@ -61,7 +61,10 @@ data class InferenceMetricsRecord(
     val effectiveMaxOut: Int = 0,
     val stopReason: String = "",
     val maxNumTokens: Int = TokenEstimator.MAX_CONTEXT_TOKENS,
-    val isLoadTimeCached: Boolean = false
+    val isLoadTimeCached: Boolean = false,
+    val requestedMaxNumTokens: Int = maxNumTokens,
+    val actualMaxNumTokens: Int = maxNumTokens,
+    val contextFallbackReason: String? = null
 ) {
     fun formatCompactStrip(): String {
         val shortModel = DiagnosticsLogStore.shortenModelId(modelId)
@@ -180,14 +183,18 @@ class DiagnosticsRingBuffer(
                     appendLine(
                         "  Промпт: sys=${m.systemPromptChars} симв. (~${m.estSystemTokens} т.) | " +
                             "user/ctx=${m.userContextChars} симв. (~${m.estUserContextTokens} т.) | " +
-                            "estInput=~${m.estInputTokens} / ${m.maxNumTokens} т."
+                            "estInput=~${m.estInputTokens} / ${m.actualMaxNumTokens} т."
                     )
                 }
                 val maxOutLabel = if (m.effectiveMaxOut > 0) m.effectiveMaxOut.toString() else "auto"
                 val stopLabel = m.stopReason.ifBlank { "—" }
                 appendLine(
-                    "  maxNumTokens: ${m.maxNumTokens} | effectiveMaxOut: $maxOutLabel | stopReason: $stopLabel"
+                    "  requestedMaxNumTokens: ${m.requestedMaxNumTokens} | actualMaxNumTokens: ${m.actualMaxNumTokens} | " +
+                        "effectiveMaxOut: $maxOutLabel | stopReason: $stopLabel"
                 )
+                if (!m.contextFallbackReason.isNullOrBlank()) {
+                    appendLine("  contextFallbackReason: ${m.contextFallbackReason}")
+                }
                 appendLine(
                     "  thoughtChars: ${m.thoughtChars} | answerChars: ${m.answerChars} | " +
                         "rawOutputLength: ${m.rawOutputLength}"

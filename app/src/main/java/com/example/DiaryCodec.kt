@@ -23,8 +23,14 @@ data class DiaryCluster(
     val aliases: List<String> = emptyList()
 ) {
     fun approxTokens(): Int {
-        val raw = title.length + summaryLines.sumOf { it.length } + lines.sumOf { it.length } + 28
-        return (raw / 2).coerceAtLeast(16)
+        val text = buildString {
+            append(title)
+            if (entities.isNotEmpty()) append(' ').append(entities.joinToString(" "))
+            if (aliases.isNotEmpty()) append(' ').append(aliases.joinToString(" "))
+            summaryLines.forEach { append('\n').append(it) }
+            lines.forEach { append('\n').append(it) }
+        }
+        return (TokenEstimator.estimateTokens(text) + 12).coerceAtLeast(16)
     }
 
     fun effectiveSummaryLines(maxLines: Int = 5): List<String> {
@@ -148,9 +154,31 @@ object DiaryCodec {
                         val cId = idxMatch.groupValues[1].uppercase()
                         val domain = idxMatch.groupValues[2].trim()
                         val rest = idxMatch.groupValues[4]
-                        val shardPart = rest.substringAfter("| shard=", "").trim().takeIf { it.isNotEmpty() }
-                        val kwPart = rest.substringBefore("| shard=").trim()
-                        val kw = kwPart.split(',')
+                        val segments = rest.split('|').map { it.trim() }.filter { it.isNotEmpty() }
+                        var shardPart: String? = null
+                        val kwSegments = mutableListOf<String>()
+                        for (seg in segments) {
+                            when {
+                                seg.startsWith("shard=", ignoreCase = true) -> {
+                                    shardPart = seg.substringAfter('=').trim().takeIf { it.isNotEmpty() }
+                                }
+                                seg.startsWith("file=", ignoreCase = true) -> {
+                                    if (shardPart == null) {
+                                        shardPart = seg.substringAfter('=').trim().takeIf { it.isNotEmpty() }
+                                    }
+                                }
+                                seg.startsWith("tier=", ignoreCase = true) ||
+                                    seg.startsWith("facts=", ignoreCase = true) ||
+                                    seg.startsWith("date=", ignoreCase = true) ||
+                                    seg.startsWith("ent=", ignoreCase = true) ||
+                                    seg.startsWith("links=", ignoreCase = true) -> {
+                                    // Служебные метаданные индекса не включаем в ключевые слова
+                                }
+                                else -> kwSegments.add(seg)
+                            }
+                        }
+                        val kw = kwSegments.joinToString(",")
+                            .split(',')
                             .map { it.trim() }
                             .filter { it.isNotEmpty() }
                         clusters.add(
@@ -344,8 +372,18 @@ object DiaryCodec {
                     currentLines.add(normalizedFact)
                 }
             } else {
-                // Фоллбек для обычного плоского текста без заголовков [C01]
-                currentId = "C01"
+                // Фоллбек для обычного плоского текста без заголовков [Cxx]: выбираем свободный ID
+                val usedIds = buildSet {
+                    parsedClusters.forEach { add(it.id.uppercase()) }
+                    idxMetaById.keys.forEach { add(it.uppercase()) }
+                }
+                var candidateNum = 1
+                var freeId = "C%02d".format(candidateNum)
+                while (freeId in usedIds) {
+                    candidateNum++
+                    freeId = "C%02d".format(candidateNum)
+                }
+                currentId = freeId
                 currentTitle = "Общие факты"
                 val normalizedFact = if (trimmed.startsWith("- ")) trimmed else "- $trimmed"
                 currentLines.add(normalizedFact)
@@ -661,18 +699,18 @@ object DiaryCodec {
             }
         }
 
-        // Перезапись противоречивых фактов на месте с отметкой даты
+        // Перезапись противоречивых фактов на месте с сохранением важных атрибутов и отметкой даты
         for (rep in replaceFacts) {
             val formatted = formatFactForMode(rep, mode, dateTag)
             val repTokens = tokenize(rep).toSet()
+            val repKey = extractFactKey(rep)
             val matchIdx = result.indexOfFirst { line ->
-                val lineKey = line.removePrefix("- ").substringBefore(":").trim()
-                val repKey = rep.substringBefore(":").trim()
-                (rep.contains(":") && line.contains(":") && lineKey.equals(repKey, ignoreCase = true)) ||
+                val lineKey = extractFactKey(line)
+                (repKey != null && lineKey != null && lineKey.equals(repKey, ignoreCase = true)) ||
                     overlapRatio(repTokens, tokenize(line).toSet()) >= 0.5f
             }
             if (matchIdx >= 0) {
-                result[matchIdx] = formatted
+                result[matchIdx] = preserveImportantAttributes(result[matchIdx], formatted)
             } else {
                 result.add(formatted)
             }
@@ -682,22 +720,24 @@ object DiaryCodec {
         for (fact in mergeFacts) {
             val formatted = formatFactForMode(fact, mode, dateTag)
             val factTokens = tokenize(fact).toSet()
+            val factKey = extractFactKey(fact)
             val matchIdx = result.indexOfFirst { line ->
                 val lineTokens = tokenize(line).toSet()
-                val sameKey = fact.contains(":") && line.contains(":") &&
-                    line.removePrefix("- ").substringBefore(":").trim()
-                        .equals(fact.substringBefore(":").trim(), ignoreCase = true)
+                val lineKey = extractFactKey(line)
+                val sameKey = factKey != null && lineKey != null && lineKey.equals(factKey, ignoreCase = true)
                 sameKey || overlapRatio(factTokens, lineTokens) >= 0.65f
             }
             if (matchIdx >= 0) {
                 val oldLine = result[matchIdx]
                 if (oldLine.equals(formatted, ignoreCase = true)) continue
                 result[matchIdx] = when (mode) {
-                    DiaryType.FAST, DiaryType.SMART_FAST -> formatted // жёсткое слияние в одну строку
+                    DiaryType.FAST, DiaryType.SMART_FAST -> preserveImportantAttributes(oldLine, formatted)
                     else -> {
-                        val oldClean = oldLine.removeSuffix(")")
-                        if (oldLine.length > 220) formatted
-                        else "$oldLine; ${fact.trim()} (+$dateTag)".replace(";;", ";")
+                        if (oldLine.length > 220) {
+                            compactLongMergedLine(oldLine, fact.trim(), dateTag)
+                        } else {
+                            "$oldLine; ${fact.trim()} (+$dateTag)".replace(";;", ";")
+                        }
                     }
                 }
             } else {
@@ -705,16 +745,81 @@ object DiaryCodec {
             }
         }
 
-        // Ограничение объёма кластера в компактных режимах
+        // Ограничение объёма кластера в компактных режимах без тихой потери [W:HIGH]
         return when (mode) {
             DiaryType.FAST -> result.takeLast(14)
             DiaryType.SMART_FAST -> {
                 val high = result.filter { it.contains("[W:HIGH]") }
                 val other = result.filterNot { it.contains("[W:HIGH]") }
-                (high + other.takeLast(6)).take(12)
+                val allowedOther = (12 - high.size).coerceIn(0, 6)
+                high + other.takeLast(allowedOther)
             }
             else -> result
         }
+    }
+
+    private fun extractFactKey(raw: String): String? {
+        val cleaned = raw.trim()
+            .removePrefix("- ")
+            .replace(Regex("""^(?:\[(?:W:)?(?:HIGH|MEDIUM|LOW)]\s*)+""", RegexOption.IGNORE_CASE), "")
+            .trim()
+        val colonIdx = cleaned.indexOf(':')
+        if (colonIdx <= 0) return null
+        return cleaned.substring(0, colonIdx).trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun preserveImportantAttributes(oldLine: String, newFormatted: String): String {
+        val extras = mutableListOf<String>()
+        if (oldLine.contains("[W:HIGH]", ignoreCase = true) &&
+            !newFormatted.contains("[W:HIGH]", ignoreCase = true)
+        ) {
+            extras.add("[W:HIGH]")
+        }
+        val relMatches = Regex("""связи:\s*C\d+(?:\s*,\s*C\d+)*""", RegexOption.IGNORE_CASE)
+            .findAll(oldLine)
+            .map { it.value.trim() }
+            .filterNot { newFormatted.contains(it, ignoreCase = true) }
+            .toList()
+        extras.addAll(relMatches)
+        if (extras.isEmpty()) return newFormatted
+        return buildString {
+            append("- ")
+            val body = newFormatted.removePrefix("- ").trim()
+            if (extras.remove("[W:HIGH]")) {
+                append("[W:HIGH] ")
+            }
+            append(body)
+            if (extras.isNotEmpty()) {
+                append(" (").append(extras.joinToString("; ")).append(')')
+            }
+        }
+    }
+
+    private fun compactLongMergedLine(oldLine: String, newFact: String, dateTag: String): String {
+        val body = oldLine.removePrefix("- ").trim()
+        val hasHigh = body.contains("[W:HIGH]", ignoreCase = true)
+        val rawSegments = body.split(';').map { it.trim() }.filter { it.isNotEmpty() }
+        val deduped = deduplicateCompactLines(rawSegments + "$newFact (+$dateTag)")
+        val compact = buildString {
+            append("- ")
+            if (hasHigh && deduped.none { it.contains("[W:HIGH]", ignoreCase = true) }) {
+                append("[W:HIGH] ")
+            }
+            val selected = mutableListOf<String>()
+            var totalLen = 0
+            // Сначала сохраняем важные/свежие сегменты в пределах компактного лимита
+            for (seg in deduped.asReversed()) {
+                val mustKeep = seg.contains("[W:HIGH]", ignoreCase = true) ||
+                    seg.contains("связи:", ignoreCase = true) ||
+                    seg.contains(newFact, ignoreCase = true)
+                if (mustKeep || totalLen + seg.length + 2 <= 280) {
+                    selected.add(seg)
+                    totalLen += seg.length + 2
+                }
+            }
+            append(selected.asReversed().joinToString("; "))
+        }
+        return compact.replace(";;", ";")
     }
 
     private fun formatFactForMode(rawFact: String, mode: DiaryType, dateTag: String): String {
@@ -840,7 +945,7 @@ object DiaryCodec {
             val root = JSONObject(indexFile.readText(Charsets.UTF_8))
             val docLengthsObj = root.optJSONObject("docLengths") ?: JSONObject()
             val termsObj = root.optJSONObject("terms") ?: JSONObject()
-            val validIds = validClusterIds ?: clusters.map { it.id.uppercase() }.toSet()
+            val validIds = (validClusterIds ?: clusters.map { it.id }).map { it.uppercase() }.toSet()
 
             // Удаляем устаревшие/архивированные и пересчитываемые ID из термов
             val affectedIds = dirtyClusterIds.map { it.uppercase() }.toMutableSet()
@@ -863,12 +968,7 @@ object DiaryCodec {
             val dirtyUpper = dirtyClusterIds.map { it.uppercase() }.toSet()
             clusters.filter { it.id.uppercase() in dirtyUpper }.forEach { cluster ->
                 val cid = cluster.id.uppercase()
-                val allTokens = tokenize(cluster.title) +
-                    cluster.keywords.flatMap { tokenize(it) } +
-                    cluster.entities.flatMap { tokenize(it) } +
-                    cluster.aliases.flatMap { tokenize(it) } +
-                    cluster.summaryLines.flatMap { tokenize(it) } +
-                    cluster.lines.flatMap { tokenize(it) }
+                val allTokens = tokenizeClusterForIndex(cluster)
                 docLengthsObj.put(cid, allTokens.size.coerceAtLeast(1))
                 val tfMap = mutableMapOf<String, Int>()
                 allTokens.forEach { t -> tfMap[t] = (tfMap[t] ?: 0) + 1 }
@@ -895,15 +995,16 @@ object DiaryCodec {
     fun writeInvertedIndex(indexFile: File, clusters: List<DiaryCluster>) {
         val inverted = mutableMapOf<String, MutableMap<String, Int>>()
         val docLengths = JSONObject()
+        val uniqueIds = HashSet<String>(clusters.size)
 
         clusters.forEach { cluster ->
-            val allTokens = tokenize(cluster.title) +
-                cluster.keywords.flatMap { tokenize(it) } +
-                cluster.lines.flatMap { tokenize(it) }
-            docLengths.put(cluster.id, allTokens.size.coerceAtLeast(1))
+            val cid = cluster.id.uppercase()
+            uniqueIds.add(cid)
+            val allTokens = tokenizeClusterForIndex(cluster)
+            docLengths.put(cid, allTokens.size.coerceAtLeast(1))
             allTokens.forEach { term ->
                 val posting = inverted.getOrPut(term) { mutableMapOf() }
-                posting[cluster.id] = (posting[cluster.id] ?: 0) + 1
+                posting[cid] = (posting[cid] ?: 0) + 1
             }
         }
 
@@ -915,13 +1016,21 @@ object DiaryCodec {
         }
 
         val root = JSONObject().apply {
-            put("docCount", clusters.size)
+            put("docCount", uniqueIds.size)
             put("docLengths", docLengths)
             put("terms", termsJson)
         }
         indexFile.parentFile?.mkdirs()
         indexFile.writeText(root.toString(), Charsets.UTF_8)
     }
+
+    private fun tokenizeClusterForIndex(cluster: DiaryCluster): List<String> =
+        tokenize(cluster.title) +
+            cluster.keywords.flatMap { tokenize(it) } +
+            cluster.entities.flatMap { tokenize(it) } +
+            cluster.aliases.flatMap { tokenize(it) } +
+            cluster.summaryLines.flatMap { tokenize(it) } +
+            cluster.lines.flatMap { tokenize(it) }
 
     fun queryBm25(indexFile: File, queryText: String, topK: Int): List<String> {
         if (!indexFile.exists()) return emptyList()

@@ -147,7 +147,7 @@ class SafeDocumentRunner private constructor(
         val isFullDocumentSweep: Boolean
     )
 
-    private data class PreparedAttachmentsBundle(
+    internal data class PreparedAttachmentsBundle(
         val text: String,
         val preCompressMs: Long,
         val removedNoiseLines: Int,
@@ -183,11 +183,13 @@ class SafeDocumentRunner private constructor(
         val failedChunkMarkers = mutableListOf<String>()
 
         val sanitizedStreamPartial: suspend (String) -> Unit = { partial ->
-            val parsed = ResponseSanitizer.splitThinkingAndAnswer(partial, isStreaming = true)
-            if (parsed.thinkingText.isNotEmpty()) {
-                onPartialThinking(parsed.thinkingText)
+            if (partial.isNotEmpty()) {
+                val parsed = ResponseSanitizer.splitThinkingAndAnswer(partial, isStreaming = true)
+                if (parsed.thinkingText.isNotEmpty()) {
+                    onPartialThinking(parsed.thinkingText)
+                }
+                onPartialText(parsed.answerText)
             }
-            onPartialText(parsed.answerText)
         }
 
         // --- Обычный чат без вложений (с дедупликацией и динамическим бюджетом контекста) ---
@@ -227,7 +229,9 @@ class SafeDocumentRunner private constructor(
                 userMessage = allocated.userMessage,
                 desiredMaxOutputTokens = directMaxOut,
                 onPartialThinking = onPartialThinking,
-                onPartialText = sanitizedStreamPartial
+                onPartialText = sanitizedStreamPartial,
+                stageType = TokenEstimator.PromptStage.DIRECT,
+                precomputedEstTokens = peakInputTokens
             )
             retriedSteps += outcome.retryCount
             val totalMs = elapsedMsSince(totalStartNs)
@@ -304,7 +308,11 @@ class SafeDocumentRunner private constructor(
             attachmentsBlock = combinedAttachmentsText,
             attachmentNames = attachmentFileNames
         )
-        val fullDirectTokens = TokenEstimator.estimatePromptInputTokens(systemInstruction, fullDirectPrompt)
+        val fullDirectTokens = TokenEstimator.estimatePromptInputTokens(
+            systemInstruction = systemInstruction,
+            userMessage = fullDirectPrompt,
+            stage = TokenEstimator.PromptStage.DIRECT
+        )
 
         // Вариант 1: всё помещается в бюджет вместе с историей и дедуплицированной памятью
         val activeMaxCtx = getMaxNumTokens()
@@ -323,7 +331,9 @@ class SafeDocumentRunner private constructor(
                 desiredMaxOutputTokens = maxOut,
                 reuseSessionGroup = null,
                 onPartialThinking = onPartialThinking,
-                onPartialText = sanitizedStreamPartial
+                onPartialText = sanitizedStreamPartial,
+                stageType = TokenEstimator.PromptStage.DIRECT,
+                precomputedEstTokens = fullDirectTokens
             )
             retriedSteps += outcome.retryCount
             val totalMs = elapsedMsSince(totalStartNs)
@@ -377,7 +387,11 @@ class SafeDocumentRunner private constructor(
             attachmentsBlock = combinedAttachmentsText,
             attachmentNames = attachmentFileNames
         )
-        val compactDirectTokens = TokenEstimator.estimatePromptInputTokens(systemInstruction, compactDirectPrompt)
+        val compactDirectTokens = TokenEstimator.estimatePromptInputTokens(
+            systemInstruction = systemInstruction,
+            userMessage = compactDirectPrompt,
+            stage = TokenEstimator.PromptStage.DIRECT
+        )
 
         if (compactDirectTokens <= directInputCeiling) {
             peakInputTokens = compactDirectTokens
@@ -400,7 +414,9 @@ class SafeDocumentRunner private constructor(
                 desiredMaxOutputTokens = maxOut,
                 reuseSessionGroup = null,
                 onPartialThinking = onPartialThinking,
-                onPartialText = sanitizedStreamPartial
+                onPartialText = sanitizedStreamPartial,
+                stageType = TokenEstimator.PromptStage.DIRECT,
+                precomputedEstTokens = compactDirectTokens
             )
             onProgress(null)
             retriedSteps += outcome.retryCount
@@ -455,10 +471,15 @@ class SafeDocumentRunner private constructor(
         val fixedMapOverhead = TokenEstimator.estimateTokens(mapSystemPrompt) +
             TokenEstimator.estimateTokens(safeShortQuery) +
             TokenEstimator.estimateTokens(bundle.fileNamesHeader) +
-            (TokenEstimator.PROMPT_FRAME_OVERHEAD_TOKENS * 2) +
+            TokenEstimator.frameOverheadTokens(TokenEstimator.PromptStage.MAP) +
             96
-        val maxChunkTokens = (TokenEstimator.maxMapInputTokensForReserve(effectiveReserve) - fixedMapOverhead)
-            .coerceIn(900, 3150)
+        val maxChunkUpperCap = if (activeMaxCtx <= TokenEstimator.MAX_CONTEXT_TOKENS) {
+            3150
+        } else {
+            (activeMaxCtx - 946).coerceIn(3150, 5600)
+        }
+        val maxChunkTokens = (TokenEstimator.maxMapInputTokensForReserve(effectiveReserve, activeMaxCtx) - fixedMapOverhead)
+            .coerceIn(900, maxChunkUpperCap)
 
         val allChunks = chunkTextByBoundaries(
             text = combinedAttachmentsText,
@@ -466,10 +487,16 @@ class SafeDocumentRunner private constructor(
             overlapTokens = DEFAULT_OVERLAP_TOKENS,
             overlapCharsOverride = DEFAULT_OVERLAP_CHARS
         )
+        val selectiveBudgetTokens = if (allChunks.size >= 4) {
+            (allChunks.size - 1) * maxChunkTokens
+        } else {
+            Int.MAX_VALUE
+        }
         val selectedIndices = selectChunkIndicesForQuery(
             chunks = allChunks,
             userQuery = userQuery,
-            intent = intent
+            intent = intent,
+            maxTotalTokens = selectiveBudgetTokens
         )
         val usedSelectiveMap = selectedIndices.size < allChunks.size
         val selectedChunks = selectedIndices.map { it to allChunks[it] }
@@ -531,7 +558,7 @@ class SafeDocumentRunner private constructor(
                     fileNamesHeader = bundle.fileNamesHeader
                 )
                 val mapUserPrompt = preparedChunk.userPrompt
-                val estTokens = TokenEstimator.estimatePromptInputTokens(mapSystemPrompt, mapUserPrompt)
+                val estTokens = preparedChunk.estimatedInputTokens
                 peakInputTokens = max(peakInputTokens, estTokens)
 
                 val outcome = executeWithRetry(
@@ -544,7 +571,9 @@ class SafeDocumentRunner private constructor(
                     desiredMaxOutputTokens = preparedChunk.maxOutputTokens,
                     reuseSessionGroup = MAP_SESSION_GROUP,
                     onPartialThinking = {},
-                    onPartialText = {}
+                    onPartialText = {},
+                    stageType = TokenEstimator.PromptStage.MAP,
+                    precomputedEstTokens = estTokens
                 )
                 mapChunkTimesMs.add(outcome.elapsedMs)
                 llmCallCount += 1 + outcome.retryCount
@@ -645,12 +674,17 @@ class SafeDocumentRunner private constructor(
             var reduceRound = 1
             val maxReducePasses = MAX_REDUCE_ROUNDS
             val reduceSystemPrompt = buildReduceSystemPrompt(intent)
-            val finalSkeleton = ""
-            val maxReduceBatchInput = (TokenEstimator.maxReduceInputTokens -
+            val finalSkeleton = bundle.skeletonText
+            val maxReduceUpperCap = if (activeMaxCtx <= TokenEstimator.MAX_CONTEXT_TOKENS) {
+                3150
+            } else {
+                (activeMaxCtx - 1024).coerceIn(3150, 5400)
+            }
+            val maxReduceBatchInput = (TokenEstimator.maxReduceInputTokensFor(activeMaxCtx) -
                 TokenEstimator.estimateTokens(reduceSystemPrompt) -
                 TokenEstimator.estimateTokens(safeShortQuery) -
-                (TokenEstimator.PROMPT_FRAME_OVERHEAD_TOKENS * 2) -
-                96).coerceIn(900, 3150)
+                TokenEstimator.frameOverheadTokens(TokenEstimator.PromptStage.REDUCE) -
+                96).coerceIn(900, maxReduceUpperCap)
 
             while (reducedNotes.isNotEmpty() &&
                 !fitsFinalAnswerBudget(
@@ -687,7 +721,11 @@ class SafeDocumentRunner private constructor(
                         userQuery = safeShortQuery,
                         fileNamesHeader = bundle.fileNamesHeader
                     )
-                    val estTokens = TokenEstimator.estimatePromptInputTokens(reduceSystemPrompt, reduceUserPrompt)
+                    val estTokens = TokenEstimator.estimatePromptInputTokens(
+                        systemInstruction = reduceSystemPrompt,
+                        userMessage = reduceUserPrompt,
+                        stage = TokenEstimator.PromptStage.REDUCE
+                    )
                     val safeReduceOut = computeSafeOutputTokens(
                         estInputTokens = estTokens,
                         desiredOutputTokens = TokenEstimator.REDUCE_RESERVE_OUTPUT_TOKENS
@@ -704,7 +742,9 @@ class SafeDocumentRunner private constructor(
                         desiredMaxOutputTokens = safeReduceOut,
                         reuseSessionGroup = REDUCE_SESSION_GROUP,
                         onPartialThinking = {},
-                        onPartialText = {}
+                        onPartialText = {},
+                        stageType = TokenEstimator.PromptStage.REDUCE,
+                        precomputedEstTokens = estTokens
                     )
                     llmCallCount += 1 + outcome.retryCount
                     retriedSteps += outcome.retryCount
@@ -800,7 +840,7 @@ class SafeDocumentRunner private constructor(
                 reducedNotes = if (nextNotes.isEmpty()) {
                     emptyList()
                 } else if (nextTotalLen >= (prevTotalLen * 0.9).toInt() && nextNotes.size == 1) {
-                    val budgetTokens = max(300, TokenEstimator.maxDirectInputTokens - 500)
+                    val budgetTokens = max(300, directInputCeiling - 500)
                     listOf(PromptBudgetAllocator.trimToTokenBudget(nextNotes.first(), budgetTokens))
                 } else {
                     nextNotes
@@ -841,7 +881,7 @@ class SafeDocumentRunner private constructor(
             )
             val safeFinalQuery = PromptBudgetAllocator.trimToTokenBudget(
                 userQuery.trim(),
-                (TokenEstimator.maxDirectInputTokens * 0.45).toInt().coerceAtLeast(180)
+                (directInputCeiling * 0.45).toInt().coerceAtLeast(180)
             )
             val finalPrompt = buildFinalUserPrompt(
                 compactMemory = safeMemoryForFinal,
@@ -850,7 +890,11 @@ class SafeDocumentRunner private constructor(
                 fileNamesHeader = bundle.fileNamesHeader,
                 documentSkeleton = finalSkeleton
             )
-            val finalEst = TokenEstimator.estimatePromptInputTokens(systemInstruction, finalPrompt)
+            val finalEst = TokenEstimator.estimatePromptInputTokens(
+                systemInstruction = systemInstruction,
+                userMessage = finalPrompt,
+                stage = TokenEstimator.PromptStage.FINAL
+            )
             val finalMaxOut = computeDynamicChatMaxOut(finalEst)
             peakInputTokens = max(peakInputTokens, finalEst)
 
@@ -864,7 +908,9 @@ class SafeDocumentRunner private constructor(
                 desiredMaxOutputTokens = finalMaxOut,
                 reuseSessionGroup = null,
                 onPartialThinking = onPartialThinking,
-                onPartialText = sanitizedStreamPartial
+                onPartialText = sanitizedStreamPartial,
+                stageType = TokenEstimator.PromptStage.FINAL,
+                precomputedEstTokens = finalEst
             )
             llmCallCount += 1 + finalOutcome.retryCount
             retriedSteps += finalOutcome.retryCount
@@ -948,9 +994,12 @@ class SafeDocumentRunner private constructor(
         desiredMaxOutputTokens: Int,
         reuseSessionGroup: String? = null,
         onPartialThinking: suspend (String) -> Unit = {},
-        onPartialText: suspend (String) -> Unit
+        onPartialText: suspend (String) -> Unit,
+        stageType: TokenEstimator.PromptStage = TokenEstimator.PromptStage.FINAL,
+        precomputedEstTokens: Int? = null
     ): CallExecutionOutcome {
-        val estFirst = TokenEstimator.estimatePromptInputTokens(systemInstruction, userMessage)
+        val estFirst = precomputedEstTokens
+            ?: TokenEstimator.estimatePromptInputTokens(systemInstruction, userMessage, stageType)
         val firstMaxOut = computeSafeOutputTokens(estFirst, desiredMaxOutputTokens)
         val firstStartNs = System.nanoTime()
         val firstResult = dispatchCall(
@@ -1022,21 +1071,26 @@ class SafeDocumentRunner private constructor(
 
         // 1 ретрай: упрощённый системный промпт + увеличенный в пределах бюджета maxOutputTokens + пересоздание сессии
         val activeMaxNumTokens = getMaxNumTokens()
-        val retryEst = TokenEstimator.estimatePromptInputTokens(fallbackSystemInstruction, userMessage)
+        val fallbackSysTokens = TokenEstimator.estimateTokens(fallbackSystemInstruction)
+        val retryEst = TokenEstimator.estimatePromptInputTokens(fallbackSystemInstruction, userMessage, stageType)
         val increasedDesiredOut = (firstMaxOut + RETRY_OUTPUT_BOOST_TOKENS)
             .coerceAtMost(activeMaxNumTokens / 2)
         val retryMaxOut = computeSafeOutputTokens(retryEst, increasedDesiredOut)
         val retryUserMessage = if (retryEst + retryMaxOut + TokenEstimator.SAFETY_TEMPLATE_TOKENS > activeMaxNumTokens) {
             val allowedUserTokens = (activeMaxNumTokens -
-                TokenEstimator.estimateTokens(fallbackSystemInstruction) -
+                fallbackSysTokens -
                 retryMaxOut -
                 TokenEstimator.SAFETY_TEMPLATE_TOKENS -
-                (TokenEstimator.PROMPT_FRAME_OVERHEAD_TOKENS * 2) - 24).coerceAtLeast(180)
+                TokenEstimator.frameOverheadTokens(stageType) - 24).coerceAtLeast(180)
             PromptBudgetAllocator.trimToTokenBudget(userMessage, allowedUserTokens)
         } else {
             userMessage
         }
-        val finalRetryEst = TokenEstimator.estimatePromptInputTokens(fallbackSystemInstruction, retryUserMessage)
+        val finalRetryEst = if (retryUserMessage === userMessage) {
+            retryEst
+        } else {
+            TokenEstimator.estimatePromptInputTokens(fallbackSystemInstruction, retryUserMessage, stageType)
+        }
         val finalRetryMaxOut = computeSafeOutputTokens(finalRetryEst, retryMaxOut)
 
         val retryStartNs = System.nanoTime()
@@ -1197,7 +1251,8 @@ class SafeDocumentRunner private constructor(
 
     private data class PreparedMapPrompt(
         val userPrompt: String,
-        val maxOutputTokens: Int
+        val maxOutputTokens: Int,
+        val estimatedInputTokens: Int
     )
 
     private fun trimChunkForOutputReserve(
@@ -1210,6 +1265,7 @@ class SafeDocumentRunner private constructor(
         desiredOutputTokens: Int,
         fileNamesHeader: String = ""
     ): PreparedMapPrompt {
+        val activeMaxCtx = getMaxNumTokens()
         var currentChunk = chunkText
         var prompt = buildMapUserPrompt(
             partNum = partNum,
@@ -1219,8 +1275,12 @@ class SafeDocumentRunner private constructor(
             intent = intent,
             fileNamesHeader = fileNamesHeader
         )
-        var est = TokenEstimator.estimatePromptInputTokens(systemPrompt, prompt)
-        val maxAllowedInput = TokenEstimator.MAX_CONTEXT_TOKENS - desiredOutputTokens - TokenEstimator.SAFETY_TEMPLATE_TOKENS
+        var est = TokenEstimator.estimatePromptInputTokens(
+            systemInstruction = systemPrompt,
+            userMessage = prompt,
+            stage = TokenEstimator.PromptStage.MAP
+        )
+        val maxAllowedInput = TokenEstimator.maxMapInputTokensForReserve(desiredOutputTokens, activeMaxCtx)
         if (est > maxAllowedInput) {
             val overhead = (est - TokenEstimator.estimateTokens(currentChunk)).coerceAtLeast(120)
             val allowedChunkTokens = (maxAllowedInput - overhead - 16).coerceAtLeast(240)
@@ -1233,10 +1293,18 @@ class SafeDocumentRunner private constructor(
                 intent = intent,
                 fileNamesHeader = fileNamesHeader
             )
-            est = TokenEstimator.estimatePromptInputTokens(systemPrompt, prompt)
+            est = TokenEstimator.estimatePromptInputTokens(
+                systemInstruction = systemPrompt,
+                userMessage = prompt,
+                stage = TokenEstimator.PromptStage.MAP
+            )
         }
         val safeOut = computeSafeOutputTokens(est, desiredOutputTokens)
-        return PreparedMapPrompt(userPrompt = prompt, maxOutputTokens = safeOut)
+        return PreparedMapPrompt(
+            userPrompt = prompt,
+            maxOutputTokens = safeOut,
+            estimatedInputTokens = est
+        )
     }
 
     private fun computeDynamicChatMaxOut(estInputTokens: Int): Int {
@@ -1354,12 +1422,18 @@ class SafeDocumentRunner private constructor(
             StepStatus.RETRIED_OK,
             StepStatus.SKIPPED_EMPTY_CHUNK,
             StepStatus.CANCELLED -> DiagnosticsLogStore.warn(TAG, diagMessage)
-            StepStatus.OK -> DiagnosticsLogStore.info(TAG, diagMessage)
+            StepStatus.OK -> {
+                // Не засоряем панель «Диагностика» десятками промежуточных Map/Reduce шагов при штатном выполнении
+                if (stage == "Final") {
+                    DiagnosticsLogStore.info(TAG, diagMessage)
+                }
+            }
         }
     }
 
-    private fun prepareCompressedAttachments(
-        attachments: List<AttachedFileDraft>
+    internal fun prepareCompressedAttachments(
+        attachments: List<AttachedFileDraft>,
+        collapseDuplicateTableRows: Boolean = true
     ): PreparedAttachmentsBundle {
         val sb = StringBuilder()
         val allSections = mutableListOf<DocumentSection>()
@@ -1371,24 +1445,34 @@ class SafeDocumentRunner private constructor(
                 rawText = doc.extractedText,
                 fileName = doc.fileName,
                 extension = ext,
-                collapseDuplicateTableRows = false
+                collapseDuplicateTableRows = collapseDuplicateTableRows
             )
             totalPreMs += compressed.elapsedMs
             totalNoise += compressed.removedNoiseLines
             allSections.addAll(compressed.sections)
             sb.appendLine("--- Файл: ${doc.fileName} (${doc.charCount} симв. -> ${compressed.compressedChars} симв.) ---")
-            if (compressed.sections.size in 2..16) {
+            if (compressed.sections.size in 2..16 && compressed.compressedChars >= INLINE_TOC_MIN_CHARS) {
                 sb.appendLine("Оглавление: ${compressed.sections.joinToString(" | ") { it.title.take(36) }}")
             }
             sb.appendLine(compressed.text.ifBlank { doc.extractedText.trim() })
             sb.appendLine()
+        }
+        val rawSkeleton = if (allSections.size >= 2) {
+            DocumentPreCompressor.buildDocumentSkeleton(allSections, maxEntries = 10)
+        } else {
+            ""
+        }
+        val boundedSkeleton = if (rawSkeleton.isNotBlank()) {
+            PromptBudgetAllocator.trimToTokenBudget(rawSkeleton, MAX_FINAL_SKELETON_TOKENS)
+        } else {
+            ""
         }
         return PreparedAttachmentsBundle(
             text = sb.toString().trim(),
             preCompressMs = totalPreMs,
             removedNoiseLines = totalNoise,
             sectionCount = allSections.size,
-            skeletonText = "",
+            skeletonText = boundedSkeleton,
             fileNamesHeader = attachments.joinToString(", ") { it.fileName }
         )
     }
@@ -1444,22 +1528,24 @@ class SafeDocumentRunner private constructor(
                 candidateEnd = snapToBestBoundary(clean, start, candidateEnd)
             }
 
-            // Гарантируем, что оценка токенов чанка строго <= maxChunkTokens
-            while (candidateEnd > start + 140 &&
-                TokenEstimator.estimateTokens(clean.substring(start, candidateEnd)) > maxChunkTokens
-            ) {
-                val curTokens = TokenEstimator.estimateTokens(clean.substring(start, candidateEnd)).toDouble()
-                val excessRatio = (maxChunkTokens.toDouble() / curTokens).coerceIn(0.25, 0.94)
+            // Гарантируем, что оценка токенов чанка строго <= maxChunkTokens (без повторного substring)
+            var curSlice = clean.substring(start, candidateEnd)
+            var curTokens = TokenEstimator.estimateTokens(curSlice)
+            while (candidateEnd > start + 140 && curTokens > maxChunkTokens) {
+                val excessRatio = (maxChunkTokens.toDouble() / curTokens.toDouble()).coerceIn(0.25, 0.94)
                 val shrunkLen = ((candidateEnd - start) * excessRatio * 0.95).toInt().coerceAtLeast(140)
                 val target = min(candidateEnd - 1, start + shrunkLen)
                 candidateEnd = snapToBestBoundary(clean, start, target)
+                curSlice = clean.substring(start, candidateEnd)
+                curTokens = TokenEstimator.estimateTokens(curSlice)
             }
 
             if (candidateEnd <= start) {
                 candidateEnd = min(totalLen, start + 256)
+                curSlice = clean.substring(start, candidateEnd)
             }
 
-            val slice = clean.substring(start, candidateEnd).trim()
+            val slice = curSlice.trim()
             if (slice.isNotEmpty()) {
                 chunks.add(slice)
             }
@@ -1487,21 +1573,38 @@ class SafeDocumentRunner private constructor(
     private fun snapToBestBoundary(text: String, start: Int, candidateEnd: Int): Int {
         val searchFloor = start + ((candidateEnd - start) * 0.65).toInt()
         if (searchFloor >= candidateEnd) return candidateEnd
-        val window = text.substring(searchFloor, candidateEnd)
 
-        val fileOrSheetBreak = max(window.lastIndexOf("\n--- Файл:"), window.lastIndexOf("\n[Лист"))
-        if (fileOrSheetBreak > 0) return searchFloor + fileOrSheetBreak
+        val fileBreak = lastIndexOfInRange(text, "\n--- Файл:", searchFloor, candidateEnd)
+        val sheetBreak = lastIndexOfInRange(text, "\n[Лист", searchFloor, candidateEnd)
+        val fileOrSheetBreak = max(fileBreak, sheetBreak)
+        if (fileOrSheetBreak > searchFloor) return fileOrSheetBreak
 
-        val paraBreak = window.lastIndexOf("\n\n")
-        if (paraBreak > 0) return searchFloor + paraBreak
+        val paraBreak = lastIndexOfInRange(text, "\n\n", searchFloor, candidateEnd)
+        if (paraBreak > searchFloor) return paraBreak
 
-        val lineBreak = window.lastIndexOf('\n')
-        if (lineBreak > 0) return searchFloor + lineBreak
+        val lineBreak = lastIndexOfCharInRange(text, '\n', searchFloor, candidateEnd)
+        if (lineBreak > searchFloor) return lineBreak
 
-        val spaceBreak = window.lastIndexOf(' ')
-        if (spaceBreak > 0) return searchFloor + spaceBreak
+        val spaceBreak = lastIndexOfCharInRange(text, ' ', searchFloor, candidateEnd)
+        if (spaceBreak > searchFloor) return spaceBreak
 
         return candidateEnd
+    }
+
+    private fun lastIndexOfInRange(text: String, needle: String, fromIndex: Int, endExclusive: Int): Int {
+        val maxStart = endExclusive - needle.length
+        if (maxStart <= fromIndex) return -1
+        for (i in maxStart downTo fromIndex + 1) {
+            if (text.regionMatches(i, needle, 0, needle.length)) return i
+        }
+        return -1
+    }
+
+    private fun lastIndexOfCharInRange(text: String, ch: Char, fromIndex: Int, endExclusive: Int): Int {
+        for (i in (endExclusive - 1) downTo fromIndex + 1) {
+            if (text[i] == ch) return i
+        }
+        return -1
     }
 
     private fun snapOverlapStart(text: String, rawStart: Int, end: Int): Int {
@@ -1534,7 +1637,8 @@ class SafeDocumentRunner private constructor(
             systemInstruction = systemInstruction,
             userMessage = prompt,
             reserveOutputTokens = TokenEstimator.DEFAULT_RESERVE_OUTPUT_TOKENS,
-            maxNumTokens = getMaxNumTokens()
+            maxNumTokens = getMaxNumTokens(),
+            stage = TokenEstimator.PromptStage.FINAL
         )
     }
 
@@ -1546,32 +1650,34 @@ class SafeDocumentRunner private constructor(
         fileNamesHeader: String = "",
         documentSkeleton: String = ""
     ): Pair<String, String> {
+        val activeMaxCtx = getMaxNumTokens()
+        val maxDirectInput = TokenEstimator.maxDirectInputTokensFor(activeMaxCtx)
         var mem = compactMemory
         val safeQuery = PromptBudgetAllocator.trimToTokenBudget(
             userQuery.trim(),
-            (TokenEstimator.maxDirectInputTokens * 0.45).toInt().coerceAtLeast(180)
+            (maxDirectInput * 0.45).toInt().coerceAtLeast(180)
         )
         var summary = notes.joinToString("\n\n")
         if (TokenEstimator.fitsWithinBudget(
-                systemInstruction,
-                buildFinalUserPrompt(mem, summary, safeQuery, fileNamesHeader, documentSkeleton)
+                systemInstruction = systemInstruction,
+                userMessage = buildFinalUserPrompt(mem, summary, safeQuery, fileNamesHeader, documentSkeleton),
+                maxNumTokens = activeMaxCtx,
+                stage = TokenEstimator.PromptStage.FINAL
             )
         ) {
             return mem to summary
         }
 
         // Сначала сжимаем компактную память, если суммарный промпт всё ещё перегружен
-        if (mem.isNotBlank() && !TokenEstimator.fitsWithinBudget(
-                systemInstruction,
-                buildFinalUserPrompt(mem, summary, safeQuery, fileNamesHeader, documentSkeleton)
-            )
-        ) {
+        if (mem.isNotBlank()) {
             mem = PromptBudgetAllocator.trimToTokenBudget(mem, 160)
         }
         val sb = StringBuilder(summary)
         while (sb.length > 160 && !TokenEstimator.fitsWithinBudget(
-                systemInstruction,
-                buildFinalUserPrompt(mem, sb.toString(), safeQuery, fileNamesHeader, documentSkeleton)
+                systemInstruction = systemInstruction,
+                userMessage = buildFinalUserPrompt(mem, sb.toString(), safeQuery, fileNamesHeader, documentSkeleton),
+                maxNumTokens = activeMaxCtx,
+                stage = TokenEstimator.PromptStage.FINAL
             )
         ) {
             val nextLen = (sb.length * 0.85).toInt().coerceAtLeast(140)
@@ -1579,15 +1685,18 @@ class SafeDocumentRunner private constructor(
         }
         summary = sb.toString().trim()
         if (!TokenEstimator.fitsWithinBudget(
-                systemInstruction,
-                buildFinalUserPrompt(mem, summary, safeQuery, fileNamesHeader, documentSkeleton)
+                systemInstruction = systemInstruction,
+                userMessage = buildFinalUserPrompt(mem, summary, safeQuery, fileNamesHeader, documentSkeleton),
+                maxNumTokens = activeMaxCtx,
+                stage = TokenEstimator.PromptStage.FINAL
             )
         ) {
             mem = ""
-            val allowedSummaryTokens = (TokenEstimator.maxDirectInputTokens -
+            val allowedSummaryTokens = (maxDirectInput -
                 TokenEstimator.estimateTokens(systemInstruction) -
                 TokenEstimator.estimateTokens(safeQuery) -
-                TokenEstimator.estimateTokens(documentSkeleton) - 112).coerceAtLeast(64)
+                TokenEstimator.estimateTokens(documentSkeleton) -
+                TokenEstimator.frameOverheadTokens(TokenEstimator.PromptStage.FINAL) - 48).coerceAtLeast(64)
             summary = PromptBudgetAllocator.trimToTokenBudget(summary, allowedSummaryTokens)
         }
         return mem to summary
@@ -1617,7 +1726,8 @@ class SafeDocumentRunner private constructor(
     internal fun selectChunkIndicesForQuery(
         chunks: List<String>,
         userQuery: String,
-        intent: QueryIntent
+        intent: QueryIntent,
+        maxTotalTokens: Int = Int.MAX_VALUE
     ): List<Int> {
         if (intent.isFullDocumentSweep || chunks.size < 4) {
             return chunks.indices.toList()
@@ -1657,35 +1767,86 @@ class SafeDocumentRunner private constructor(
         }
 
         val targetK = (chunks.size * 0.4).toInt().coerceIn(2, 4).coerceAtMost(chunks.size)
-        val corePicked = scored
+        val coreEntries = scored
             .filter { it.second > 0.0 }
             .sortedByDescending { it.second }
             .take(targetK)
-            .map { it.first }
-            .toSortedSet()
+        val corePicked = coreEntries.map { it.first }.toSortedSet()
 
         if (corePicked.isEmpty()) {
             return chunks.indices.toList()
         }
 
+        // Добавляем соседей по убыванию релевантности ядра с контролем суммарного токенового бюджета
+        val chunkTokenCache = IntArray(chunks.size) { -1 }
+        fun tokensOf(i: Int): Int {
+            var cached = chunkTokenCache[i]
+            if (cached < 0) {
+                cached = TokenEstimator.estimateTokens(chunks[i])
+                chunkTokenCache[i] = cached
+            }
+            return cached
+        }
+
         val withNeighbors = corePicked.toMutableSet()
-        for (idx in corePicked) {
-            if (idx - 1 >= 0) withNeighbors.add(idx - 1)
-            if (idx + 1 < chunks.size) withNeighbors.add(idx + 1)
+        var runningTokens = withNeighbors.sumOf { tokensOf(it) }
+        val maxSelectiveChunks = (chunks.size - 1).coerceAtLeast(corePicked.size)
+
+        for ((idx, _) in coreEntries) {
+            val candidates = intArrayOf(idx - 1, idx + 1)
+            for (cand in candidates) {
+                if (cand !in chunks.indices || cand in withNeighbors) continue
+                if (withNeighbors.size >= maxSelectiveChunks) break
+                val candTokens = tokensOf(cand)
+                if (runningTokens + candTokens <= maxTotalTokens) {
+                    withNeighbors.add(cand)
+                    runningTokens += candTokens
+                }
+            }
         }
         return withNeighbors.sorted()
     }
 
-    private fun detectQueryIntent(userQuery: String): QueryIntent {
+    internal fun detectQueryIntent(userQuery: String): QueryIntent {
         val q = userQuery.lowercase()
-        val isDetailedCode = DETAILED_CODE_KEYWORDS.any { q.contains(it) }
-        val isFullSweep = FULL_SWEEP_KEYWORDS.any { q.contains(it) }
-        val isBrief = !isDetailedCode && BRIEF_QUERY_KEYWORDS.any { q.contains(it) }
+        val isDetailedCode = DETAILED_CODE_KEYWORDS.any { containsNonNegatedKeyword(q, it) }
+        val hasExplicitFullSweep = EXPLICIT_FULL_SWEEP_KEYWORDS.any { containsNonNegatedKeyword(q, it) }
+        val hasSoftFullSweep = SOFT_FULL_SWEEP_KEYWORDS.any { containsNonNegatedKeyword(q, it) }
+        val hasTargetedCue = TARGETED_QUERY_KEYWORDS.any { q.contains(it) } ||
+            DiarySearchEngine.extractExactSignals(userQuery).isNotEmpty()
+        val isFullSweep = hasExplicitFullSweep || (hasSoftFullSweep && !hasTargetedCue)
+        val isBrief = !isDetailedCode && BRIEF_QUERY_KEYWORDS.any { containsNonNegatedKeyword(q, it) }
         return QueryIntent(
             isBrief = isBrief,
             isDetailedCodeOrAudit = isDetailedCode,
             isFullDocumentSweep = isFullSweep
         )
+    }
+
+    private fun containsNonNegatedKeyword(lowerQuery: String, keyword: String): Boolean {
+        var searchFrom = 0
+        while (searchFrom < lowerQuery.length) {
+            val idx = lowerQuery.indexOf(keyword, startIndex = searchFrom)
+            if (idx < 0) return false
+            val clauseStart = findClauseBoundaryBefore(lowerQuery, idx)
+            val clausePrefix = lowerQuery.substring(clauseStart, idx)
+            val nearStart = (idx - 14).coerceAtLeast(clauseStart)
+            val nearPrefix = lowerQuery.substring(nearStart, idx)
+            val isNegated = NEGATION_PREFIX_REGEX.containsMatchIn(nearPrefix) ||
+                CLAUSE_NEGATION_REGEX.containsMatchIn(clausePrefix.trimStart())
+            if (!isNegated) return true
+            searchFrom = idx + keyword.length
+        }
+        return false
+    }
+
+    private fun findClauseBoundaryBefore(text: String, endIndex: Int): Int {
+        for (i in (endIndex - 1) downTo 0) {
+            when (text[i]) {
+                ',', ';', '.', '!', '?', '\n', '—' -> return i + 1
+            }
+        }
+        return 0
     }
 
     internal fun effectiveMapReserveTokens(intent: QueryIntent): Int =
@@ -1830,6 +1991,8 @@ class SafeDocumentRunner private constructor(
         private const val RETRY_OUTPUT_BOOST_TOKENS = 160
         private const val STATUS_CODE_RUNTIME_FAILURE = 13
 
+        private const val INLINE_TOC_MIN_CHARS = 6_000
+        private const val MAX_FINAL_SKELETON_TOKENS = 180
         private const val SIMPLE_MAP_SYSTEM_PROMPT =
             "Кратко перечисли основные факты, имена, даты и числа из фрагмента файла ниже на русском языке."
         private const val SIMPLE_REDUCE_SYSTEM_PROMPT =
@@ -1837,14 +2000,24 @@ class SafeDocumentRunner private constructor(
         private const val SIMPLE_FINAL_SYSTEM_PROMPT =
             "Дай краткий и точный ответ на вопрос пользователя по прикреплённому расшифрованному файлу."
 
+        private val NEGATION_PREFIX_REGEX = Regex("""(?<![а-яёa-z])(?:не|без|не\s+надо|не\s+нужно|вместо)\s+$""")
+        private val CLAUSE_NEGATION_REGEX = Regex("""^(?:не|без|не\s+надо|не\s+нужно|вместо)\s+""")
+
         private val BRIEF_QUERY_KEYWORDS = listOf(
             "кратко", "перескаж", "что в файле", "о чём файл", "о чем файл",
             "суть", "резюме", "тезис", "коротко", "в двух словах", "обзор"
         )
-        private val FULL_SWEEP_KEYWORDS = listOf(
-            "суммир", "итог", "весь файл", "полн", "целиком", "перескаж",
-            "что в файле", "о чём файл", "о чем файл", "обзор", "аудит", "все раздел", "резюме"
+        private val EXPLICIT_FULL_SWEEP_KEYWORDS = listOf(
+            "суммир", "итог", "весь файл", "полн", "целиком", "аудит", "все раздел"
         )
+        private val SOFT_FULL_SWEEP_KEYWORDS = listOf(
+            "перескаж", "что в файле", "о чём файл", "о чем файл", "обзор", "резюме"
+        )
+        private val TARGETED_QUERY_KEYWORDS = listOf(
+            "найд", "поищ", "где ", "какое значен", "какое число", "укажи ",
+            "только ", "конкретн", "параметр ", "выпиши ", "цитату ", "цитата "
+        )
+        private val FULL_SWEEP_KEYWORDS = EXPLICIT_FULL_SWEEP_KEYWORDS + SOFT_FULL_SWEEP_KEYWORDS
         private val DETAILED_CODE_KEYWORDS = listOf(
             "код", "функци", "класс", "метод", "модул", "архитектур",
             "ошибк", "баг", "реализац", "подробн", "деталь", "блок", "листинг", "формул"

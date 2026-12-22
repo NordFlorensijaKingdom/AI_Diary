@@ -402,6 +402,16 @@ private fun LastRunMetricsCard(metrics: InferenceMetricsRecord?) {
                     )
 
                     MetricPill(
+                        label = "requestedMaxNumTokens",
+                        value = "${metrics.requestedMaxNumTokens}"
+                    )
+
+                    MetricPill(
+                        label = "actualMaxNumTokens",
+                        value = "${metrics.actualMaxNumTokens}"
+                    )
+
+                    MetricPill(
                         label = "effectiveMaxOut",
                         value = if (metrics.effectiveMaxOut > 0) {
                             "${metrics.effectiveMaxOut} т."
@@ -460,6 +470,23 @@ private fun LastRunMetricsCard(metrics: InferenceMetricsRecord?) {
                     }
                 }
 
+                if (!metrics.contextFallbackReason.isNullOrBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("diagnostics_context_fallback_reason")
+                    ) {
+                        Text(
+                            text = "contextFallbackReason: ${metrics.contextFallbackReason}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+
                 if (metrics.estInputTokens > 0 || metrics.systemPromptChars > 0 || metrics.userContextChars > 0) {
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -493,7 +520,7 @@ private fun LastRunMetricsCard(metrics: InferenceMetricsRecord?) {
                                 )
                                 MetricPill(
                                     label = "estInput",
-                                    value = "~${metrics.estInputTokens} / ${metrics.maxNumTokens} т."
+                                    value = "~${metrics.estInputTokens} / ${metrics.actualMaxNumTokens} т."
                                 )
                             }
                         }
