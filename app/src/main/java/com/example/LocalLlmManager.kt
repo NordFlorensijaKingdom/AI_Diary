@@ -98,7 +98,8 @@ sealed class LlmCallResult {
         val finishReason: String? = null,
         val metrics: LocalLlmManager.LlmMetrics = LocalLlmManager.LlmMetrics(0L, 1L, 0.0, 0),
         val rawLength: Int = text.length,
-        val thinkingText: String = ""
+        val thinkingText: String = "",
+        val rawOutput: String = text
     ) : LlmCallResult()
 
     data class EmptyOutput(
@@ -166,7 +167,9 @@ interface LocalLlmEngine {
                         text = gen.text,
                         finishReason = "stop",
                         metrics = gen.metrics,
-                        rawLength = gen.text.length
+                        rawLength = maxOf(gen.rawOutput.length, gen.text.length),
+                        thinkingText = gen.thinkingText,
+                        rawOutput = gen.rawOutput
                     )
                 }
             },
@@ -404,7 +407,8 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         val text: String,
         val metrics: LlmMetrics,
         val wasCancelled: Boolean = false,
-        val thinkingText: String = ""
+        val thinkingText: String = "",
+        val rawOutput: String = text
     )
 
     private data class FinalParsedOutcome(
@@ -1108,18 +1112,37 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
     }
 
     override fun cancelGeneration() {
-        val conv = synchronized(nativeStateLock) { activeConversation }
-        invokeCancelProcessSafely(conv, source = "cancelGeneration")
+        cancelGeneration(caller = "LocalLlmEngine.cancelGeneration", reason = "interface_cancel", jobId = null)
     }
 
-    private fun invokeCancelProcessSafely(conversation: Conversation?, source: String) {
+    fun cancelGeneration(caller: String, reason: String, jobId: Long? = null) {
+        val conv = synchronized(nativeStateLock) { activeConversation }
+        if (conv == null) {
+            DiagnosticsLogStore.info(
+                DIAG_TAG,
+                "cancelGeneration skipped (no active session) · caller=$caller · reason=$reason · jobId=${jobId ?: "none"}"
+            )
+            return
+        }
+        invokeCancelProcessSafely(conv, source = caller, reason = reason, jobId = jobId)
+    }
+
+    private fun invokeCancelProcessSafely(
+        conversation: Conversation?,
+        source: String,
+        reason: String = "unspecified",
+        jobId: Long? = null
+    ) {
         cancelRequested = true
         val convId = conversation?.let { System.identityHashCode(it) }
         if (!cancelGuard.tryAcquire(convId)) {
             return
         }
         try {
-            DiagnosticsLogStore.info(DIAG_TAG, "Запрошена отмена генерации (cancelProcess, $source)")
+            DiagnosticsLogStore.info(
+                DIAG_TAG,
+                "Запрошена отмена генерации (cancelProcess) · caller=$source · reason=$reason · jobId=${jobId ?: "none"} · sessionId=${convId ?: "none"}"
+            )
             runCatching { conversation?.cancelProcess() }
         } finally {
             cancelGuard.release()
@@ -1281,10 +1304,16 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 pendingFreshLoad = false
                 lastEngineLoadTimeMs to !fresh
             }
-            val renderMode = if (enableStreamingFlush) cachedStreamRenderMode else StreamRenderMode.FULL
-            val bufferIntervalMs = renderMode.flushIntervalMs ?: STREAM_UI_FLUSH_INTERVAL_MS
+            val effectiveStreamingFlush = enableStreamingFlush && roleLabel == LlmTaskRole.CHAT_FINAL.name
+            val renderMode = if (effectiveStreamingFlush) cachedStreamRenderMode else StreamRenderMode.FULL
+            val flushInterval = resolveEffectiveFlushIntervalMs(
+                enableStreamingFlush = effectiveStreamingFlush,
+                renderMode = renderMode,
+                actualBackend = actBackend
+            )
+            val bufferIntervalMs = flushInterval ?: STREAM_UI_FLUSH_INTERVAL_MS
             val streamBuffer = StreamingUiBuffer(flushIntervalMs = bufferIntervalMs)
-            if (enableStreamingFlush) {
+            if (effectiveStreamingFlush) {
                 activeStreamBuffer = streamBuffer
             }
             var recordedMetrics = false
@@ -1349,7 +1378,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
             val flushMutex = Mutex()
 
             suspend fun flushBufferedUi(force: Boolean) {
-                if (!enableStreamingFlush) {
+                if (!effectiveStreamingFlush) {
                     return
                 }
                 if (!force && (cancelRequested || isClosed || !streamBuffer.hasPendingChanges())) {
@@ -1406,8 +1435,9 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                         }
                         DiagnosticsLogStore.info(
                             DIAG_TAG,
-                            "Session created ($roleLabel): $activeModelId · backend=$actBackend" +
+                            "Session created ($roleLabel): $activeModelId · sessionId=${System.identityHashCode(created)} · backend=$actBackend" +
                                 (if (fallbackFlag) " (fallback)" else "") +
+                                " · renderMode=${renderMode.id} · flushIntervalMs=${flushInterval ?: -1}" +
                                 " · requestedMaxNumTokens=$reqMaxNumTokensSnapshot · actualMaxNumTokens=$activeMaxNumTokens" +
                                 " · sys=${promptBreakdown.systemPromptChars}ch (~${promptBreakdown.estSystemTokens}t)" +
                                 " · user=${promptBreakdown.userContextChars}ch (~${promptBreakdown.estUserContextTokens}t)" +
@@ -1419,7 +1449,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 if (reusedExisting) {
                     DiagnosticsLogStore.info(
                         DIAG_TAG,
-                        "Session reused ($roleLabel): baseTokens=$baseUsedTokens" +
+                        "Session reused ($roleLabel): sessionId=${System.identityHashCode(conversation)} · baseTokens=$baseUsedTokens" +
                             " · sys=${promptBreakdown.systemPromptChars}ch (~${promptBreakdown.estSystemTokens}t)" +
                             " · user=${promptBreakdown.userContextChars}ch (~${promptBreakdown.estUserContextTokens}t)" +
                             " · estInput=${promptBreakdown.estInputTokens}t"
@@ -1430,13 +1460,12 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 var rawFinishReason: String? = null
                 try {
                     coroutineScope {
-                        // Режим отрисовки UI при стриминге (только для UI-ответа CHAT_FINAL):
-                        // BEAUTIFUL (0 мс) — посимвольно при каждом чанке без таймера;
-                        // BALANCED (2000 мс) — батчинг раз в 2 секунды;
-                        // FULL (null) — без промежуточных обновлений, только финальный flush.
-                        val flushInterval = if (enableStreamingFlush) renderMode.flushIntervalMs else null
-                        val flushPerChunk = enableStreamingFlush && flushInterval == 0L
-                        val flusherJob = if (enableStreamingFlush && flushInterval != null && flushInterval > 0L) {
+                        // Режим отрисовки UI при стриминге (строго для UI-ответа CHAT_FINAL):
+                        // BALANCED / GPU — гарантированный интервал 2000 мс + финальный flush;
+                        // FULL — без промежуточных обновлений, только финальный flush;
+                        // BEAUTIFUL (на CPU) — посимвольный вывод.
+                        val flushPerChunk = effectiveStreamingFlush && flushInterval == 0L
+                        val flusherJob = if (effectiveStreamingFlush && flushInterval != null && flushInterval > 0L) {
                             launch(Dispatchers.Default) {
                                 while (isActive && !cancelRequested && !isClosed) {
                                     delay(flushInterval)
@@ -1453,7 +1482,15 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                                 thinkingConfig = thinkingConfig
                             ).collect { chunk ->
                                 if (cancelRequested || !currentCoroutineContext().isActive || isClosed) {
-                                    invokeCancelProcessSafely(currentConversation, source = "streamCollect")
+                                    invokeCancelProcessSafely(
+                                        conversation = currentConversation,
+                                        source = "streamCollect",
+                                        reason = when {
+                                            isClosed -> "manager_closed"
+                                            cancelRequested -> "cancel_requested"
+                                            else -> "coroutine_inactive"
+                                        }
+                                    )
                                     throw CancellationException("Generation cancelled")
                                 }
 
@@ -1487,19 +1524,21 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                         }
                     }
                 } finally {
-                    // Мгновенный финальный сброс буфера (при завершении или отмене)
-                    if (enableStreamingFlush) {
+                    // Мгновенный финальный сброс буфера (при завершении, ошибке или отмене)
+                    if (effectiveStreamingFlush) {
                         runCatching { flushBufferedUi(force = true) }
                     }
                 }
 
                 val endNs = System.nanoTime()
                 val finalSnap = streamBuffer.snapshotFinal()
+                val rawTextUntouched = finalSnap.rawText
                 val rawLength = finalSnap.rawLength
+                val hasReminderCandidate = ReminderActionParser.hasActionCandidate(rawTextUntouched)
                 val (finalThinking, answer, hasUnclosedThought, unclosedFallbackApplied) =
                     withContext(Dispatchers.Default) {
                         val parsedFinal = ResponseSanitizer.splitThinkingAndAnswer(
-                            rawText = finalSnap.rawText,
+                            rawText = rawTextUntouched,
                             isStreaming = false
                         )
                         val combinedThinking = combineThinkingTexts(
@@ -1520,7 +1559,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 val normalizedRawReason = rawFinishReason?.takeIf { it.isNotBlank() }
                 val finishReason = when {
                     cancelRequested || isClosed -> "cancelled"
-                    !hasUnclosedThought && answer.isEmpty() -> normalizedRawReason ?: "empty_eos"
+                    !hasUnclosedThought && answer.isEmpty() && !hasReminderCandidate -> normalizedRawReason ?: "empty_eos"
                     hasUnclosedThought -> {
                         if (normalizedRawReason != null && !normalizedRawReason.equals("stop", ignoreCase = true)) {
                             normalizedRawReason
@@ -1572,7 +1611,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                         )
                         LlmCallResult.Cancelled
                     }
-                    answer.isEmpty() -> {
+                    answer.isEmpty() && !hasReminderCandidate -> {
                         emitMetrics(
                             ttftMs = built.metrics.ttftMs,
                             totalMs = built.metrics.totalMs,
@@ -1620,7 +1659,8 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                             finishReason = finishReason,
                             metrics = built.metrics,
                             rawLength = rawLength,
-                            thinkingText = finalThinking
+                            thinkingText = finalThinking,
+                            rawOutput = rawTextUntouched
                         )
                     }
                 }
@@ -1722,6 +1762,8 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         maxOutputTokens: Int? = null,
         forceRecreateSession: Boolean = false,
         allowThinking: Boolean = false,
+        roleLabel: String = LlmTaskRole.CHAT_FINAL.name,
+        enableStreamingFlush: Boolean = roleLabel == LlmTaskRole.CHAT_FINAL.name,
         onPartialThinking: suspend (String) -> Unit = {},
         onPartialText: suspend (String) -> Unit = {}
     ): Result<LlmGenerationResult> {
@@ -1735,6 +1777,8 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 maxOutputTokens = maxOutputTokens,
                 forceRecreateSession = forceRecreateSession,
                 allowThinking = allowThinking,
+                roleLabel = roleLabel,
+                enableStreamingFlush = enableStreamingFlush,
                 onPartialThinking = onPartialThinking,
                 onPartialText = onPartialText
             )
@@ -1744,7 +1788,8 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                     text = call.text,
                     metrics = call.metrics,
                     wasCancelled = false,
-                    thinkingText = call.thinkingText
+                    thinkingText = call.thinkingText,
+                    rawOutput = call.rawOutput
                 )
             )
             is LlmCallResult.EmptyOutput -> Result.failure(
@@ -1873,6 +1918,8 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
             maxOutputTokens = maxOutputTokens,
             forceRecreateSession = forceRecreateSession,
             allowThinking = role == LlmTaskRole.CHAT_FINAL,
+            roleLabel = role.name,
+            enableStreamingFlush = role == LlmTaskRole.CHAT_FINAL,
             onPartialText = onPartialText
         )
     }
@@ -1990,27 +2037,31 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
 
     override fun isReady(): Boolean = !isClosed && engine != null && loadedModelPath != null
 
-    fun close() {
+    fun close(caller: String = "LocalLlmManager.close", reason: String = "explicit_close") {
         isClosed = true
-        cancelGeneration()
+        val activeConv = synchronized(nativeStateLock) { activeConversation }
+        if (activeConv != null) {
+            invokeCancelProcessSafely(activeConv, source = caller, reason = reason)
+        }
         if (engineMutex.tryLock()) {
             try {
-                closeInternal()
+                closeInternal(caller = caller, reason = reason)
             } finally {
                 engineMutex.unlock()
             }
         } else {
-            // Активная нативная операция декодера ещё выполняется — отменяем процесс безопасно через guard
             val conv = synchronized(nativeStateLock) {
                 val existing = activeConversation
                 activeConversation = null
                 existing
             }
-            invokeCancelProcessSafely(conv, source = "close")
+            if (conv != null) {
+                invokeCancelProcessSafely(conv, source = "$caller.defer", reason = reason)
+            }
         }
     }
 
-    private fun closeInternal() {
+    private fun closeInternal(caller: String = "LocalLlmManager.closeInternal", reason: String = "unspecified") {
         val convToClose: Conversation?
         val engToClose: Engine?
         val prevModel: String?
@@ -2030,11 +2081,15 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
             lastEngineLoadTimeMs = 0L
             pendingFreshLoad = false
         }
+        val sessionId = convToClose?.let { System.identityHashCode(it) }
         runCatching { convToClose?.close() }
         runCatching { engToClose?.close() }
         if (engToClose != null || convToClose != null) {
             val shortName = prevModel?.let { DiagnosticsLogStore.shortenModelId(it) } ?: "none"
-            DiagnosticsLogStore.info(DIAG_TAG, "Engine/Session closed: $shortName")
+            DiagnosticsLogStore.info(
+                DIAG_TAG,
+                "Engine/Session closed: $shortName · caller=$caller · reason=$reason · sessionId=${sessionId ?: "none"}"
+            )
         }
     }
 
@@ -2120,6 +2175,20 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
 
         private val statusCodeRegex = Regex("""Status\s+Code\s*:?\s*(\d+)""", RegexOption.IGNORE_CASE)
         private val THOUGHT_CHANNEL_KEYS = listOf("thought", "thinking", "reasoning")
+
+        fun resolveEffectiveFlushIntervalMs(
+            enableStreamingFlush: Boolean,
+            renderMode: StreamRenderMode,
+            actualBackend: String
+        ): Long? {
+            if (!enableStreamingFlush) return null
+            if (renderMode == StreamRenderMode.FULL) return null
+            return if (renderMode == StreamRenderMode.BALANCED) {
+                STREAM_UI_FLUSH_INTERVAL_MS
+            } else {
+                renderMode.flushIntervalMs
+            }
+        }
 
         fun parseStatusCode(message: String): Int? =
             statusCodeRegex.find(message)?.groupValues?.getOrNull(1)?.toIntOrNull()

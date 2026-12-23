@@ -55,7 +55,93 @@ object ResponseSanitizer {
         """(?:<\|channel>\s*thought\b|<thought>|<think>)([\s\S]*)$""",
         setOf(RegexOption.IGNORE_CASE)
     )
-    private val partialThoughtTagPrefixes = listOf("<|channel>thought", "<|channel>", "<thought>", "<think>")
+    private val reminderActionTagDetectRegex = Regex(
+        """<\s*reminder[_\s-]?action\b""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    private val reminderActionCompleteRegex = Regex(
+        """<\s*reminder[_\s-]?action\b[^>]*>(.*?)<\s*/\s*reminder[_\s-]?action\s*>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    private val reminderActionUnclosedRegex = Regex(
+        """<\s*reminder[_\s-]?action\b.*$""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    private val reminderActionUnclosedBodyRegex = Regex(
+        """<\s*reminder[_\s-]?action\b[^>]*>(.+)$""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    private val partialThoughtTagPrefixes = listOf(
+        "<|channel>thought",
+        "<|channel>",
+        "<thought>",
+        "<think>",
+        "<reminder_action>",
+        "</reminder_action>"
+    )
+
+    data class ReminderActionExtraction(
+        val tagFound: Boolean = false,
+        val completePayloads: List<String> = emptyList(),
+        val unclosedPayloads: List<String> = emptyList(),
+        val hadUnclosedTag: Boolean = false
+    ) {
+        val allPayloads: List<String>
+            get() = completePayloads + unclosedPayloads
+    }
+
+    fun stripThoughtBlocks(rawText: String): String {
+        if (rawText.isEmpty() || rawText.indexOf('<') < 0) return rawText
+        return thoughtOpenCloseRegex.replace(rawText, "")
+    }
+
+    fun hasReminderActionTag(rawText: String): Boolean {
+        if (rawText.isEmpty() || rawText.indexOf('<') < 0) return false
+        return reminderActionTagDetectRegex.containsMatchIn(rawText)
+    }
+
+    /**
+     * Разделяет полные и незакрытые теги `<reminder_action>...</reminder_action>` (включая пробелы/переносы внутри тега).
+     * Черновики внутри `<thought>...</thought>` игнорируются.
+     */
+    fun extractReminderActionDetails(rawText: String): ReminderActionExtraction {
+        if (!hasReminderActionTag(rawText)) return ReminderActionExtraction()
+        val withoutThoughts = stripThoughtBlocks(rawText)
+        if (!hasReminderActionTag(withoutThoughts)) {
+            return ReminderActionExtraction(tagFound = false)
+        }
+        val complete = mutableListOf<String>()
+        val remainder = reminderActionCompleteRegex.replace(withoutThoughts) { match ->
+            val body = match.groupValues[1].trim()
+            if (body.isNotEmpty()) {
+                complete.add(body)
+            }
+            ""
+        }
+        val hadUnclosed = reminderActionTagDetectRegex.containsMatchIn(remainder)
+        val unclosed = mutableListOf<String>()
+        if (hadUnclosed) {
+            val unclosedBody = reminderActionUnclosedBodyRegex.find(remainder)?.groupValues?.get(1)?.trim()
+            if (!unclosedBody.isNullOrEmpty()) {
+                unclosed.add(unclosedBody)
+            }
+        }
+        return ReminderActionExtraction(
+            tagFound = true,
+            completePayloads = complete,
+            unclosedPayloads = unclosed,
+            hadUnclosedTag = hadUnclosed
+        )
+    }
+
+    /**
+     * Извлекает JSON-тела из полных блоков `<reminder_action>...</reminder_action>`,
+     * а при обрыве генерации до закрывающего тега — также из незакрытого хвоста `<reminder_action>{...}`.
+     * Черновики внутри `<thought>...</thought>` игнорируются.
+     * Вызывается строго один раз ПОСЛЕ завершения генерации (не на каждом тике стриминга).
+     */
+    fun extractReminderActionPayloads(rawText: String): List<String> =
+        extractReminderActionDetails(rawText).allPayloads
 
     fun splitThinkingAndAnswer(rawText: String, isStreaming: Boolean): ParsedAssistantResponse {
         if (rawText.isEmpty()) return ParsedAssistantResponse("", "")
@@ -70,6 +156,12 @@ object ResponseSanitizer {
         var hasUnclosedThought = false
         var remaining = rawText
         if (hasAngle) {
+            // Полностью скрываем служебные теги действий календаря <reminder_action>...</reminder_action>
+            if (hasReminderActionTag(remaining)) {
+                remaining = reminderActionCompleteRegex.replace(remaining, "")
+                remaining = reminderActionUnclosedRegex.replace(remaining, "")
+            }
+
             remaining = thoughtOpenCloseRegex.replace(remaining) { match ->
                 val captured = match.groupValues.drop(1).firstOrNull { it.isNotEmpty() }.orEmpty().trim()
                 if (captured.isNotEmpty()) {
@@ -90,7 +182,7 @@ object ResponseSanitizer {
                 val trimmedTailStart = remaining.lastIndexOf('<')
                 if (trimmedTailStart >= 0) {
                     val tail = remaining.substring(trimmedTailStart).lowercase()
-                    if (tail.length < 20 && partialThoughtTagPrefixes.any { it.startsWith(tail) }) {
+                    if (tail.length < 22 && partialThoughtTagPrefixes.any { it.startsWith(tail) }) {
                         remaining = remaining.substring(0, trimmedTailStart)
                     }
                 }

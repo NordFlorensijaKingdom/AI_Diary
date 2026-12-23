@@ -161,4 +161,35 @@
     <string name="diagnostics_copied_toast">Логи и метрики скопированы</string>
     <string name="diagnostics_cleared_toast">Журнал диагностики очищен</string>
     <string name="cd_diagnostics_icon">Диагностика</string>
+
+    <string name="action_calendar">Календарь</string>
+    <string name="cd_calendar_icon">Открыть календарь напоминаний</string>
+    <string name="calendar_title">Календарь</string>
+    <string name="calendar_tab_selected_day">За день</string>
+    <string name="calendar_tab_upcoming">Все</string>
+    <string name="calendar_empty_day">На выбранный день напоминаний нет</string>
+    <string name="calendar_empty_upcoming">Предстоящих напоминаний пока нет</string>
+    <string name="calendar_empty_hint">Попросите в чате «Напомни завтра в 9:30 позвонить врачу» или нажмите «+».</string>
+    <string name="calendar_add_reminder">Добавить напоминание</string>
+    <string name="calendar_edit_reminder">Изменить напоминание</string>
+    <string name="calendar_field_title">Название</string>
+    <string name="calendar_field_title_placeholder">Например: Позвонить врачу</string>
+    <string name="calendar_field_note">Заметка</string>
+    <string name="calendar_field_note_placeholder">Необязательный комментарий</string>
+    <string name="calendar_field_date">Дата</string>
+    <string name="calendar_field_time">Время</string>
+    <string name="calendar_field_recurrence">Повтор</string>
+    <string name="calendar_exact_alarm_hint">Точные будильники ограничены системой — уведомления могут срабатывать с небольшой задержкой.</string>
+    <string name="calendar_exact_alarm_settings">Открыть</string>
+    <string name="calendar_notifications_denied">Разрешите уведомления в настройках, чтобы не пропускать напоминания.</string>
+    <string name="calendar_delete_title">Удалить напоминание?</string>
+    <string name="calendar_delete_body">Напоминание «%1$s» будет удалено.</string>
+    <string name="reminder_deleted_notice">Напоминание удалено</string>
+    <string name="reminders_channel_name">Напоминания AI Diary</string>
+    <string name="reminders_channel_description">Локальные напоминания и события из календаря</string>
+    <string name="cd_prev_month">Предыдущий месяц</string>
+    <string name="cd_next_month">Следующий месяц</string>
+    <string name="cd_edit_reminder">Редактировать напоминание</string>
+    <string name="cd_delete_reminder">Удалить напоминание</string>
+    <string name="cd_add_reminder">Создать напоминание</string>
 </resources>

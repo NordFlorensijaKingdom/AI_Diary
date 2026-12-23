@@ -346,11 +346,23 @@ object PromptBudgetAllocator {
             .coerceAtLeast(600)
 
         var wasTrimmed = false
-        val safeSystem = if (TokenEstimator.estimateTokens(systemInstruction) > MAX_SYSTEM_PROMPT_TOKENS) {
+        val trimmedRawSystem = systemInstruction.trim()
+        val safeSystem = if (TokenEstimator.estimateTokens(trimmedRawSystem) > MAX_SYSTEM_PROMPT_TOKENS) {
             wasTrimmed = true
-            trimToTokenBudget(systemInstruction, MAX_SYSTEM_PROMPT_TOKENS)
+            val timeIdx = trimmedRawSystem.lastIndexOf(DiaryStorage.CURRENT_TIME_MARKER)
+            val reminderIdx = trimmedRawSystem.indexOf(DiaryStorage.REMINDER_ACTION_MARKER)
+            val suffixStart = listOf(timeIdx, reminderIdx).filter { it > 0 }.minOrNull() ?: -1
+            if (suffixStart > 0) {
+                val dynamicSuffix = "\n" + trimmedRawSystem.substring(suffixStart).trim()
+                val basePart = trimmedRawSystem.substring(0, suffixStart).trim()
+                val suffixTokens = TokenEstimator.estimateTokens(dynamicSuffix)
+                val baseBudget = (MAX_SYSTEM_PROMPT_TOKENS - suffixTokens - 4).coerceAtLeast(64)
+                trimToTokenBudget(basePart, baseBudget) + dynamicSuffix
+            } else {
+                trimToTokenBudget(trimmedRawSystem, MAX_SYSTEM_PROMPT_TOKENS)
+            }
         } else {
-            systemInstruction.trim()
+            trimmedRawSystem
         }
         val sysTokens = TokenEstimator.estimateTokens(safeSystem)
         val userTotalBudget = (totalInputBudget - sysTokens - 24).coerceAtLeast(256)

@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.ComponentCallbacks2
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -24,10 +25,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.ChatScreen
 import com.example.ui.DiagnosticsScreen
 import com.example.ui.DiaryEditorDialog
+import com.example.ui.RemindersCalendarScreen
 import com.example.ui.SettingsScreen
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.resolveDarkTheme
@@ -76,9 +79,54 @@ class MainActivity : ComponentActivity() {
                 val snackbarHostState = remember { SnackbarHostState() }
                 val uiScope = rememberCoroutineScope()
                 var showSettings by rememberSaveable { mutableStateOf(false) }
+                var showCalendar by rememberSaveable {
+                    mutableStateOf(intent?.getBooleanExtra(ReminderScheduler.EXTRA_OPEN_CALENDAR, false) == true)
+                }
                 var showDiagnostics by rememberSaveable { mutableStateOf(false) }
                 var showDiaryDialog by rememberSaveable { mutableStateOf(false) }
                 val diagnosticsSnapshot by DiagnosticsLogStore.state.collectAsStateWithLifecycle()
+                val reminders by chatViewModel.reminders.collectAsStateWithLifecycle()
+                val pendingNotifPerm by chatViewModel.pendingNotificationPermissionRequest.collectAsStateWithLifecycle()
+
+                val notificationPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    if (!granted) {
+                        uiScope.launch {
+                            snackbarHostState.showSnackbar(
+                                getString(R.string.calendar_notifications_denied)
+                            )
+                        }
+                    }
+                }
+
+                fun ensureNotificationPermissionIfNeeded() {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val granted = ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (!granted) {
+                            runCatching {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }
+                    }
+                }
+
+                LaunchedEffect(pendingNotifPerm) {
+                    if (pendingNotifPerm) {
+                        chatViewModel.consumeNotificationPermissionRequest()
+                        ensureNotificationPermissionIfNeeded()
+                    }
+                }
+
+                LaunchedEffect(showCalendar) {
+                    if (showCalendar) {
+                        chatViewModel.loadRemindersForCalendar()
+                        ensureNotificationPermissionIfNeeded()
+                    }
+                }
 
                 LaunchedEffect(uiState.developerModeEnabled) {
                     if (!uiState.developerModeEnabled && showDiagnostics) {
@@ -139,6 +187,23 @@ class MainActivity : ComponentActivity() {
                         onClearLogs = chatViewModel::clearDiagnosticsLogs,
                         snackbarHostState = snackbarHostState
                     )
+                } else if (showCalendar) {
+                    RemindersCalendarScreen(
+                        reminders = reminders,
+                        canScheduleExactAlarms = chatViewModel.canScheduleExactAlarms(),
+                        userNotice = uiState.userNotice,
+                        onNoticeShown = chatViewModel::consumeNotice,
+                        onBack = { showCalendar = false },
+                        onAddReminder = { title, note, triggerMs, recurrence ->
+                            chatViewModel.addManualReminder(title, note, triggerMs, recurrence)
+                        },
+                        onUpdateReminder = { id, title, note, triggerMs, recurrence, isEnabled ->
+                            chatViewModel.updateReminder(id, title, note, triggerMs, recurrence, isEnabled = isEnabled)
+                        },
+                        onToggleReminder = chatViewModel::toggleReminder,
+                        onDeleteReminder = chatViewModel::deleteReminder,
+                        snackbarHostState = snackbarHostState
+                    )
                 } else if (showSettings) {
                     SettingsScreen(
                         uiState = uiState,
@@ -174,6 +239,10 @@ class MainActivity : ComponentActivity() {
                         onOpenSettings = {
                             chatViewModel.refreshDownloads()
                             showSettings = true
+                        },
+                        onOpenCalendar = {
+                            chatViewModel.loadRemindersForCalendar()
+                            showCalendar = true
                         },
                         onOpenDiagnostics = {
                             showDiagnostics = true

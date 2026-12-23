@@ -43,6 +43,13 @@ class ChatViewModel(
     private val chatStore = ChatStore(appContext, diaryStorage)
     private val diaryWorker = DiaryBackgroundWorker(diaryStorage, llmManager)
     private val safeDocumentRunner = SafeDocumentRunner(diaryStorage, llmManager)
+    private val reminderRepository = ReminderRepository(appContext)
+    private val reminderScheduler = ReminderScheduler(appContext)
+
+    val reminders: StateFlow<List<ReminderItem>> = reminderRepository.remindersFlow
+    private val _pendingNotificationPermissionRequest = MutableStateFlow(false)
+    val pendingNotificationPermissionRequest: StateFlow<Boolean> =
+        _pendingNotificationPermissionRequest.asStateFlow()
 
     private var pendingModelPath: String?
         get() = savedStateHandle.get<String>(STATE_PENDING_MODEL_PATH)
@@ -590,8 +597,13 @@ class ChatViewModel(
             val defaultTitle = appContext.getString(R.string.default_chat_title)
             val wasActive = _uiState.value.activeChatId == chatId
             if (wasActive && _uiState.value.isGenerating) {
+                val cancelledJobId = activeGenerationId.takeIf { it > 0L }
                 activeGenerationId = 0L
-                llmManager.cancelGeneration()
+                llmManager.cancelGeneration(
+                    caller = "ChatViewModel.deleteChat",
+                    reason = "active_chat_deleted",
+                    jobId = cancelledJobId
+                )
                 generationJob?.cancel()
             }
             diaryWorker.cancelPendingForChat(chatId)
@@ -831,8 +843,13 @@ class ChatViewModel(
         isModelSwitching = true
         thinkingDebounceJob?.cancel()
         thinkingDebounceJob = null
+        val cancelledJobId = activeGenerationId.takeIf { it > 0L }
         activeGenerationId = 0L
-        llmManager.cancelGeneration()
+        llmManager.cancelGeneration(
+            caller = "ChatViewModel.prepareForModelSwitch",
+            reason = "model_switch",
+            jobId = cancelledJobId
+        )
         generationJob?.cancel()
         generationJob?.join()
         _uiState.update {
@@ -1062,6 +1079,7 @@ class ChatViewModel(
             return
         }
         lastStopRequestMs = now
+        val cancelledJobId = activeGenerationId.takeIf { it > 0L }
         activeGenerationId = 0L
         val bufferedSnap = llmManager.getActiveStreamSnapshot()
         val jobToJoin = generationJob
@@ -1084,7 +1102,11 @@ class ChatViewModel(
         val hasBufferedText = bufferedSnap != null && bufferedSnap.rawLength > 0
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                llmManager.cancelGeneration()
+                llmManager.cancelGeneration(
+                    caller = "ChatViewModel.stopGeneration",
+                    reason = "user_stop_button",
+                    jobId = cancelledJobId
+                )
             }
             withTimeoutOrNull(1_500L) { jobToJoin?.join() }
             if ((hasBufferedText || rawPartial.isNotBlank()) && targetChatId.isNotBlank()) {
@@ -1149,7 +1171,7 @@ class ChatViewModel(
         val attachments = currentState.pendingAttachments
         if (text.isEmpty() && attachments.isEmpty()) return
 
-        if (!currentState.canSend) {
+        if (!currentState.canSend || generationJob?.isActive == true) {
             if (currentState.modelState !is ModelState.Ready) {
                 showNotice(appContext.getString(R.string.input_placeholder_no_model), isError = true)
             }
@@ -1214,7 +1236,20 @@ class ChatViewModel(
                     PreparedMemoryBlock("", emptyList(), 0, 0, fromCache = true, prepTimeMs = 0L)
                 }
 
-                // Этап 2 (на Dispatchers.Default): статичный системный промпт + привязка к активным файлам
+                // Ленивый доступ к календарю:
+                // 1) Читаем ReminderRepository СТРОГО по явному запросу просмотра планов/напоминаний
+                val shouldReadReminders = ReminderIntentRouter.shouldReadReminders(text)
+                val ephemeralRemindersBlock = if (shouldReadReminders) {
+                    reminderRepository.formatForPrompt()
+                } else {
+                    ""
+                }
+                val remindersInjected = shouldReadReminders && ephemeralRemindersBlock.isNotBlank()
+
+                // 2) Подмешиваем дату и жёсткую инструкцию <reminder_action> в sys только при интенте напоминания
+                val intentMatched = ReminderIntentRouter.shouldInjectReminderInstructions(text)
+
+                // Этап 2 (на Dispatchers.Default): статичный системный промпт + привязка к файлам (+ дата/инструкция при интенте)
                 val systemInstruction = withContext(Dispatchers.Default) {
                     val activeFileNames = if (attachmentNames.isNotEmpty()) {
                         attachmentNames
@@ -1225,15 +1260,24 @@ class ChatViewModel(
                             ?.attachmentNames
                             .orEmpty()
                     }
+                    val nowPrompt = ReminderTimeUtils.formatSystemPromptDateTime(System.currentTimeMillis())
                     diaryStorage.buildChatSystemInstruction(
                         rolePrompt = rolePrompt,
-                        attachedFileNames = activeFileNames
+                        attachedFileNames = activeFileNames,
+                        currentDateTimePrompt = nowPrompt,
+                        includeReminderInstructions = intentMatched
                     )
                 }
-                val effectiveUserQuery = if (text.isNotBlank()) {
+                val baseUserQuery = if (text.isNotBlank()) {
                     text
                 } else {
                     "Проанализируй прикреплённые файлы и кратко изложи суть."
+                }
+                // Эфемерный блок напоминаний передаётся только в этот запрос и НЕ сохраняется в историю чата
+                val effectiveUserQuery = if (remindersInjected) {
+                    "[НАПОМИНАНИЯ И ПЛАНЫ]\n$ephemeralRemindersBlock\n[/НАПОМИНАНИЯ И ПЛАНЫ]\n\n$baseUserQuery"
+                } else {
+                    baseUserQuery
                 }
 
                 val result = safeDocumentRunner.run(
@@ -1291,20 +1335,73 @@ class ChatViewModel(
                 result.fold(
                     onSuccess = { generation ->
                         val metrics = generation.metrics
+                        // 1) Сначала запускаем парсер напоминаний на ПОЛНОМ нетронутом rawOutput — строго ДО санитайзера
+                        val reminderApply = if (!generation.wasCancelled) {
+                            ReminderActionParser.applyFromRawResponse(
+                                rawResponseText = generation.rawText,
+                                sourceChatId = targetChatId,
+                                repository = reminderRepository,
+                                onSchedule = { item -> reminderScheduler.schedule(item) },
+                                onCancelSchedule = { id -> reminderScheduler.cancel(id) }
+                            )
+                        } else {
+                            ReminderApplyResult()
+                        }
+                        if (reminderApply.appliedCount > 0) {
+                            _pendingNotificationPermissionRequest.value = true
+                        }
+                        // 2) Только после парсера выполняем финальную очистку ответа для UI
                         val cleanFinalText = withContext(Dispatchers.Default) {
                             ResponseSanitizer.sanitizeAssistantOutput(
                                 rawText = generation.text,
                                 isStreaming = false
                             )
                         }
+                        val rawLen = maxOf(generation.rawLength, generation.rawText.length)
+                        val answerChars = cleanFinalText.length
+                        val skipReasonPart = if (reminderApply.skippedCount > 0 && reminderApply.skipReasons.isNotEmpty()) {
+                            " reason=${reminderApply.skipReasons.joinToString("; ")}"
+                        } else {
+                            ""
+                        }
+                        val shouldLogRawPreview = (intentMatched && !reminderApply.reminderTagFound) ||
+                            rawLen != answerChars
+                        val rawPreviewPart = if (shouldLogRawPreview) {
+                            val preview = ReminderActionParser.buildRawPreviewForLog(
+                                generation.rawText.ifEmpty { generation.text },
+                                maxChars = 240
+                            )
+                            " rawLen=$rawLen answerChars=$answerChars rawPreview=\"$preview\""
+                        } else {
+                            ""
+                        }
+                        val zoneDiag = ReminderTimeUtils.formatZoneDiagnostic()
+                        val savedLocalPart = if (reminderApply.createdOrUpdatedItems.isNotEmpty()) {
+                            val savedList = reminderApply.createdOrUpdatedItems.joinToString(",") {
+                                ReminderTimeUtils.formatIsoLocalDateTime(it.triggerAtMillis)
+                            }
+                            " savedLocal=$savedList zone=$zoneDiag"
+                        } else if (intentMatched || reminderApply.reminderTagFound) {
+                            " zone=$zoneDiag"
+                        } else {
+                            ""
+                        }
                         Log.d(
                             PERF_LOG_TAG,
                             String.format(
                                 Locale.US,
-                                "chatReply ttft=%dms tokPerSec=%.2f cancelled=%b mapReduce=%b selectiveMap=%b chunksBefore=%d chunksAfter=%d reduceRounds=%d llmCalls=%d preCompress=%dms peakTokens=%d clustersLoaded=%d (%s) memoryChars=%d cacheHit=%b memPrep=%dms searchMs=%dms totalMs=%d",
+                                "chatReply ttft=%dms tokPerSec=%.2f cancelled=%b remindersInjected=%b intentMatched=%b reminderTagFound=%b applied=%d skipped=%d%s%s%s mapReduce=%b selectiveMap=%b chunksBefore=%d chunksAfter=%d reduceRounds=%d llmCalls=%d preCompress=%dms peakTokens=%d clustersLoaded=%d (%s) memoryChars=%d cacheHit=%b memPrep=%dms searchMs=%dms totalMs=%d",
                                 metrics.ttftMs,
                                 metrics.tokensPerSec,
                                 generation.wasCancelled,
+                                remindersInjected,
+                                intentMatched,
+                                reminderApply.reminderTagFound,
+                                reminderApply.appliedCount,
+                                reminderApply.skippedCount,
+                                skipReasonPart,
+                                savedLocalPart,
+                                rawPreviewPart,
                                 generation.usedMapReduce,
                                 generation.usedSelectiveMap,
                                 generation.chunksBeforeFilter,
@@ -1321,6 +1418,13 @@ class ChatViewModel(
                                 preparedMemory.searchTimeMs,
                                 metrics.totalMs
                             )
+                        )
+                        DiagnosticsLogStore.info(
+                            "Reminders",
+                            "remindersInjected=$remindersInjected intentMatched=$intentMatched " +
+                                "reminderTagFound=${reminderApply.reminderTagFound} " +
+                                "applied=${reminderApply.appliedCount} skipped=${reminderApply.skippedCount}" +
+                                "$skipReasonPart$savedLocalPart$rawPreviewPart"
                         )
 
                         if (generation.wasCancelled && cleanFinalText.isBlank()) {
@@ -1390,12 +1494,16 @@ class ChatViewModel(
                                     state.diaryState
                                 },
                                 messagesSinceDiaryUpdate = if (isStillActive) nextPersistedCount else state.messagesSinceDiaryUpdate,
-                                userNotice = if (generation.wasCancelled) {
-                                    appContext.getString(R.string.generation_stopped_notice)
-                                } else {
-                                    state.userNotice
+                                userNotice = when {
+                                    generation.wasCancelled -> appContext.getString(R.string.generation_stopped_notice)
+                                    reminderApply.summaryNotice != null -> reminderApply.summaryNotice
+                                    else -> state.userNotice
                                 },
-                                isErrorNotice = if (generation.wasCancelled) false else state.isErrorNotice
+                                isErrorNotice = if (generation.wasCancelled || reminderApply.summaryNotice != null) {
+                                    false
+                                } else {
+                                    state.isErrorNotice
+                                }
                             )
                         }
 
@@ -1792,6 +1900,7 @@ class ChatViewModel(
         val targetChatId = _uiState.value.activeChatId
         if (targetChatId.isBlank()) return
         val wasGeneratingActive = _uiState.value.isGenerating
+        val cancelledJobId = if (wasGeneratingActive) activeGenerationId.takeIf { it > 0L } else null
         if (wasGeneratingActive) {
             activeGenerationId = 0L
         }
@@ -1801,7 +1910,13 @@ class ChatViewModel(
         clearChatPendingConsolidation(targetChatId)
         viewModelScope.launch {
             if (wasGeneratingActive) {
-                withContext(Dispatchers.IO) { llmManager.cancelGeneration() }
+                withContext(Dispatchers.IO) {
+                    llmManager.cancelGeneration(
+                        caller = "ChatViewModel.clearChat",
+                        reason = "user_clear_chat",
+                        jobId = cancelledJobId
+                    )
+                }
                 withTimeoutOrNull(1_500L) { jobToCancel?.join() }
             }
             val refreshedIndex = chatWriteMutex.withLock {
@@ -1833,13 +1948,149 @@ class ChatViewModel(
         _uiState.update { it.copy(userNotice = null, isErrorNotice = false) }
     }
 
+    fun loadRemindersForCalendar() {
+        viewModelScope.launch {
+            reminderRepository.refreshFromDisk()
+        }
+    }
+
+    fun consumeNotificationPermissionRequest() {
+        _pendingNotificationPermissionRequest.value = false
+    }
+
+    fun addManualReminder(
+        title: String,
+        note: String,
+        triggerAtMillis: Long,
+        recurrence: RecurrenceRule,
+        intervalValue: Int = 1
+    ) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) return
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val effectiveTrigger = if (recurrence != RecurrenceRule.ONCE && triggerAtMillis <= now) {
+                ReminderTimeUtils.computeNextTriggerMillis(
+                    baseMillis = triggerAtMillis,
+                    recurrence = recurrence,
+                    intervalValue = intervalValue,
+                    afterMillis = now
+                ) ?: triggerAtMillis
+            } else {
+                triggerAtMillis
+            }
+            val item = ReminderItem(
+                title = cleanTitle,
+                note = note.trim(),
+                triggerAtMillis = effectiveTrigger,
+                recurrence = recurrence,
+                intervalValue = intervalValue.coerceAtLeast(1),
+                isEnabled = recurrence != RecurrenceRule.ONCE || effectiveTrigger > now,
+                createdAtMillis = now,
+                sourceChatId = _uiState.value.activeChatId.ifBlank { null }
+            )
+            reminderRepository.add(item)
+            if (item.isEnabled) {
+                reminderScheduler.schedule(item, now)
+                _pendingNotificationPermissionRequest.value = true
+            }
+            showNotice(
+                "Напоминание добавлено: ${ReminderTimeUtils.formatShortDateTime(item.triggerAtMillis)}",
+                isError = false
+            )
+        }
+    }
+
+    fun updateReminder(
+        id: String,
+        title: String,
+        note: String,
+        triggerAtMillis: Long,
+        recurrence: RecurrenceRule,
+        intervalValue: Int = 1,
+        isEnabled: Boolean
+    ) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) return
+        viewModelScope.launch {
+            val existing = reminderRepository.getById(id) ?: return@launch
+            val now = System.currentTimeMillis()
+            val effectiveTrigger = if (recurrence != RecurrenceRule.ONCE && triggerAtMillis <= now) {
+                ReminderTimeUtils.computeNextTriggerMillis(
+                    baseMillis = triggerAtMillis,
+                    recurrence = recurrence,
+                    intervalValue = intervalValue,
+                    afterMillis = now
+                ) ?: triggerAtMillis
+            } else {
+                triggerAtMillis
+            }
+            val updated = existing.copy(
+                title = cleanTitle,
+                note = note.trim(),
+                triggerAtMillis = effectiveTrigger,
+                recurrence = recurrence,
+                intervalValue = intervalValue.coerceAtLeast(1),
+                isEnabled = isEnabled
+            )
+            reminderRepository.update(updated)
+            if (updated.isEnabled) {
+                reminderScheduler.schedule(updated, now)
+                _pendingNotificationPermissionRequest.value = true
+            } else {
+                reminderScheduler.cancel(updated.id)
+            }
+            showNotice(
+                "Напоминание обновлено: ${ReminderTimeUtils.formatShortDateTime(updated.triggerAtMillis)}",
+                isError = false
+            )
+        }
+    }
+
+    fun toggleReminder(id: String, enabled: Boolean) {
+        viewModelScope.launch {
+            val updated = reminderRepository.toggleEnabled(id, enabled) ?: return@launch
+            if (enabled) {
+                val now = System.currentTimeMillis()
+                val scheduled = if (updated.triggerAtMillis <= now && updated.recurrence != RecurrenceRule.ONCE) {
+                    val next = ReminderTimeUtils.computeNextTriggerMillis(
+                        baseMillis = updated.triggerAtMillis,
+                        recurrence = updated.recurrence,
+                        intervalValue = updated.intervalValue,
+                        afterMillis = now
+                    ) ?: updated.triggerAtMillis
+                    val shifted = updated.copy(triggerAtMillis = next)
+                    reminderRepository.update(shifted)
+                    shifted
+                } else {
+                    updated
+                }
+                reminderScheduler.schedule(scheduled, now)
+                _pendingNotificationPermissionRequest.value = true
+            } else {
+                reminderScheduler.cancel(id)
+            }
+        }
+    }
+
+    fun deleteReminder(id: String) {
+        viewModelScope.launch {
+            if (reminderRepository.delete(id)) {
+                reminderScheduler.cancel(id)
+                showNotice(appContext.getString(R.string.reminder_deleted_notice), isError = false)
+            }
+        }
+    }
+
+    fun canScheduleExactAlarms(): Boolean = reminderScheduler.canScheduleExactAlarms()
+
     private fun showNotice(message: String, isError: Boolean) {
         _uiState.update { it.copy(userNotice = message, isErrorNotice = isError) }
     }
 
     override fun onCleared() {
         diaryWorker.shutdown()
-        llmManager.close()
+        llmManager.close(caller = "ChatViewModel.onCleared", reason = "viewmodel_cleared")
         super.onCleared()
     }
 

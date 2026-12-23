@@ -900,7 +900,9 @@ class DiaryStorage(context: Context) {
      */
     fun buildChatSystemInstruction(
         rolePrompt: String = "",
-        attachedFileNames: List<String> = emptyList()
+        attachedFileNames: List<String> = emptyList(),
+        currentDateTimePrompt: String? = null,
+        includeReminderInstructions: Boolean = false
     ): String {
         val cleanRole = rolePrompt.trim()
         val fileHint = if (attachedFileNames.isNotEmpty()) {
@@ -909,15 +911,25 @@ class DiaryStorage(context: Context) {
         } else {
             ""
         }
+        val dateHint = if (!currentDateTimePrompt.isNullOrBlank()) {
+            "\n$CURRENT_TIME_MARKER $currentDateTimePrompt."
+        } else {
+            ""
+        }
+        val reminderHint = if (includeReminderInstructions && !currentDateTimePrompt.isNullOrBlank()) {
+            "\n" + buildReminderInstructionBlock(currentDateTimePrompt)
+        } else {
+            ""
+        }
         return if (cleanRole.isNotEmpty()) {
             """
                 $cleanRole
                 Отвечай на русском языке, используй аккуратный Markdown. Опирайся на контекст памяти, беседы и расшифрованный текст прикреплённых файлов.
                 Если пользователь спрашивает «что в файле?» или ссылается на «файл»/«документ», отвечай по прикреплённому расшифрованному файлу.
-                Никогда не выводи и не цитируй служебные метки [ПАМЯТЬ], [/ПАМЯТЬ], [СВОДКА ПО ДОКУМЕНТУ] или [#IDX] в ответе.$fileHint
+                Никогда не выводи и не цитируй служебные метки [ПАМЯТЬ], [/ПАМЯТЬ], [СВОДКА ПО ДОКУМЕНТУ] или [#IDX] в ответе.$fileHint$dateHint$reminderHint
             """.trimIndent()
         } else {
-            STATIC_SYSTEM_PROMPT + fileHint
+            STATIC_SYSTEM_PROMPT + fileHint + dateHint + reminderHint
         }
     }
 
@@ -1171,6 +1183,14 @@ class DiaryStorage(context: Context) {
         private const val CONSOLIDATION_MAX_INPUT_TOKENS = 2_900
         private const val MAX_ASSEMBLED_CACHE = 24
         private const val MAX_ATTACHMENTS_PROMPT_CHARS = 8_000
+        const val CURRENT_TIME_MARKER = "Сейчас:"
+        const val REMINDER_ACTION_MARKER = "У тебя есть встроенная система напоминаний через приложение."
+
+        fun buildReminderInstructionBlock(currentDateTimePrompt: String): String =
+            "$REMINDER_ACTION_MARKER Не говори, что не можешь ставить напоминания. " +
+                """Добавь в конец ответа скрытый тег: <reminder_action>{"action":"create","datetime":"YYYY-MM-DDTHH:mm","title":"...","note":"...","recurrence":"ONCE"}</reminder_action> """ +
+                "(допустимые recurrence: ONCE, DAILY, WEEKLY, MONTHLY, YEARLY; action: create, update, delete; для update/delete укажи id или matchTitle)."
+
         private const val STATIC_SYSTEM_PROMPT =
             "Ты — точный локальный ассистент. Отвечай на русском языке, используй аккуратный Markdown. " +
                 "Опирайся на контекст памяти, беседы и расшифрованный текст прикреплённых файлов. " +

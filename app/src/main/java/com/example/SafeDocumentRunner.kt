@@ -140,7 +140,9 @@ class SafeDocumentRunner private constructor(
         val retriedSteps: Int = 0,
         val failedChunkMarkers: List<String> = emptyList(),
         val analysisSummaryBadge: String? = null,
-        val thinkingText: String = ""
+        val thinkingText: String = "",
+        val rawText: String = text,
+        val rawLength: Int = rawText.length
     )
 
     internal data class QueryIntent(
@@ -226,12 +228,20 @@ class SafeDocumentRunner private constructor(
                     "dedupSavedTok=${dedup.savedEstimatedTokens} dedupDroppedLines=${dedup.droppedLineCount} " +
                     "dedupDroppedClusters=${dedup.droppedClusterCount}"
             )
+            val timeMarkerIdx = allocated.systemInstruction.lastIndexOf(DiaryStorage.CURRENT_TIME_MARKER)
+            val reminderMarkerIdx = allocated.systemInstruction.indexOf(DiaryStorage.REMINDER_ACTION_MARKER)
+            val suffixStart = listOf(timeMarkerIdx, reminderMarkerIdx).filter { it >= 0 }.minOrNull() ?: -1
+            val finalFallbackSys = if (suffixStart >= 0) {
+                SIMPLE_FINAL_SYSTEM_PROMPT + "\n" + allocated.systemInstruction.substring(suffixStart).trim()
+            } else {
+                SIMPLE_FINAL_SYSTEM_PROMPT
+            }
             val outcome = executeWithRetry(
                 stage = "Final",
                 chunkIndex = "direct",
                 role = LlmTaskRole.CHAT_FINAL,
                 systemInstruction = allocated.systemInstruction,
-                fallbackSystemInstruction = SIMPLE_FINAL_SYSTEM_PROMPT,
+                fallbackSystemInstruction = finalFallbackSys,
                 userMessage = allocated.userMessage,
                 desiredMaxOutputTokens = directMaxOut,
                 onPartialThinking = onPartialThinking,
@@ -266,8 +276,14 @@ class SafeDocumentRunner private constructor(
                     Exception(formatErrorMessage(call), call.cause)
                 )
                 is LlmCallResult.Success -> {
-                    val parsed = ResponseSanitizer.splitThinkingAndAnswer(call.text, isStreaming = false)
-                    val clean = parsed.answerText
+                    val untouchedRaw = call.rawOutput.ifEmpty { call.text }
+                    val parsed = ResponseSanitizer.splitThinkingAndAnswer(untouchedRaw, isStreaming = false)
+                    val hasReminderActions = ReminderActionParser.hasActionCandidate(untouchedRaw)
+                    val clean = if (parsed.answerText.isBlank() && hasReminderActions) {
+                        "Готово, обрабатываю напоминание."
+                    } else {
+                        parsed.answerText
+                    }
                     val finalThinking = mergeThinkingTexts(call.thinkingText, parsed.thinkingText)
                     if (clean.isBlank()) {
                         Result.failure(Exception("Ответ модели после очистки служебных тегов оказался пуст."))
@@ -287,7 +303,9 @@ class SafeDocumentRunner private constructor(
                                 dedupDroppedClusters = dedup.droppedClusterCount,
                                 retriedSteps = retriedSteps,
                                 analysisSummaryBadge = buildSummaryBadge(0, retriedSteps, 0),
-                                thinkingText = finalThinking
+                                thinkingText = finalThinking,
+                                rawText = untouchedRaw,
+                                rawLength = maxOf(call.rawLength, untouchedRaw.length)
                             )
                         )
                     }
@@ -1210,8 +1228,14 @@ class SafeDocumentRunner private constructor(
                 Exception(formatErrorMessage(call), call.cause)
             )
             is LlmCallResult.Success -> {
-                val parsed = ResponseSanitizer.splitThinkingAndAnswer(call.text, isStreaming = false)
-                val cleaned = parsed.answerText
+                val untouchedRaw = call.rawOutput.ifEmpty { call.text }
+                val parsed = ResponseSanitizer.splitThinkingAndAnswer(untouchedRaw, isStreaming = false)
+                val hasReminderActions = ReminderActionParser.hasActionCandidate(untouchedRaw)
+                val cleaned = if (parsed.answerText.isBlank() && hasReminderActions) {
+                    "Готово, обрабатываю напоминание."
+                } else {
+                    parsed.answerText
+                }
                 val finalThinking = mergeThinkingTexts(call.thinkingText, parsed.thinkingText)
                 if (cleaned.isBlank()) {
                     Result.failure(
@@ -1247,7 +1271,9 @@ class SafeDocumentRunner private constructor(
                             retriedSteps = retriedSteps,
                             failedChunkMarkers = failedChunkMarkers.toList(),
                             analysisSummaryBadge = summaryBadge,
-                            thinkingText = finalThinking
+                            thinkingText = finalThinking,
+                            rawText = untouchedRaw,
+                            rawLength = maxOf(call.rawLength, untouchedRaw.length)
                         )
                     )
                 }

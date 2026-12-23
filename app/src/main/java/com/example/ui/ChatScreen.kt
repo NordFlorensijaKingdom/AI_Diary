@@ -132,6 +132,7 @@ import java.util.Locale
 fun ChatScreen(
     uiState: ChatUiState,
     onOpenSettings: () -> Unit,
+    onOpenCalendar: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     onCreateChat: () -> Unit,
     onSelectChat: (String) -> Unit,
@@ -209,6 +210,10 @@ fun ChatScreen(
                 onOpenSettings = {
                     coroutineScope.launch { drawerState.close() }
                     onOpenSettings()
+                },
+                onOpenCalendar = {
+                    coroutineScope.launch { drawerState.close() }
+                    onOpenCalendar()
                 },
                 onOpenDiagnostics = {
                     coroutineScope.launch { drawerState.close() }
