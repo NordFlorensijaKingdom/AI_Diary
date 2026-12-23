@@ -52,10 +52,14 @@ class DiaryBackgroundWorker(
         workerScope.launch {
             for (task in taskQueue) {
                 val key = taskKey(task.chatId, task.readType)
+                val prevPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
                 try {
                     executeTask(task)
                 } finally {
+                    if (prevPriority != null) {
+                        runCatching { Process.setThreadPriority(prevPriority) }
+                    }
                     val followUp = pendingFollowUpByKey.remove(key)
                     if (followUp != null) {
                         val reSent = taskQueue.trySend(followUp).isSuccess

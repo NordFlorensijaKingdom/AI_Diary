@@ -60,8 +60,25 @@ class DiaryStorage(context: Context) {
         }
     }
 
+    private fun sanitizeChatId(chatId: String): String {
+        val clean = chatId.trim()
+        require(
+            clean.isNotEmpty() &&
+                !clean.contains('\u0000') &&
+                !clean.contains('/') &&
+                !clean.contains('\\') &&
+                !clean.contains("..")
+        ) { "Invalid chatId: $chatId" }
+        val rootCanonical = runCatching { chatsRootDir.canonicalFile }.getOrElse { chatsRootDir.absoluteFile }
+        val candidate = File(rootCanonical, clean)
+        val candCanonical = runCatching { candidate.canonicalFile }.getOrElse { candidate.absoluteFile }
+        val rootPrefix = rootCanonical.path.let { if (it.endsWith(File.separator)) it else it + File.separator }
+        require(candCanonical.path.startsWith(rootPrefix)) { "chatId escapes chats root: $chatId" }
+        return clean
+    }
+
     fun diaryDirFor(chatId: String, type: DiaryType): File =
-        File(File(File(chatsRootDir, chatId), DIARIES_DIR_NAME), type.id)
+        File(File(File(chatsRootDir, sanitizeChatId(chatId)), DIARIES_DIR_NAME), type.id)
 
     fun diaryFileFor(chatId: String, type: DiaryType = DiaryType.FAST): File {
         val dir = diaryDirFor(chatId, type)
@@ -79,10 +96,11 @@ class DiaryStorage(context: Context) {
         diaryFileFor(chatId, type).absolutePath
 
     fun hasAnyDiaryData(chatId: String): Boolean {
-        val chatDiariesDir = File(File(chatsRootDir, chatId), DIARIES_DIR_NAME)
+        val safeId = runCatching { sanitizeChatId(chatId) }.getOrNull() ?: return false
+        val chatDiariesDir = File(File(chatsRootDir, safeId), DIARIES_DIR_NAME)
         if (!chatDiariesDir.exists()) return false
         return DiaryType.entries.any { type ->
-            val dir = diaryDirFor(chatId, type)
+            val dir = diaryDirFor(safeId, type)
             storageManager.manifestFile(dir).exists() ||
                 storageManager.singleDiaryFile(dir).exists() ||
                 storageManager.textIndexFile(dir).exists() ||
@@ -599,27 +617,58 @@ class DiaryStorage(context: Context) {
 
             var primaryReport: DiaryConsolidationReport? = null
             var primaryManifest: DiaryManifestData? = null
+            var primaryFailure: Throwable? = null
+            val nonPrimaryFailures = mutableListOf<String>()
             targetTypes.forEach { type ->
-                val dir = diaryDirFor(chatId, type)
-                val outcome = storageManager.withDiaryDirLock(dir) {
-                    patchApplier.apply(
-                        diaryDir = dir,
-                        mode = type,
-                        payload = payload,
-                        recentMessages = recentMessages,
-                        messagesDelta = messagesDelta,
-                        promptEstimatedTokens = promptEstimatedTokens,
-                        usedRetry = usedRetry
-                    )
+                try {
+                    val dir = diaryDirFor(chatId, type)
+                    val payloadForType = if (type == readType || writeMode != DiaryWriteMode.ALL) {
+                        payload
+                    } else {
+                        // Не навязываем числовой cluster_id из основного дневника другому типу, чтобы избежать перезаписи несвязанной темы
+                        payload.copy(
+                            ops = payload.ops.map { op ->
+                                if (op.op == MemoryOpType.NEW || op.clusterId == null) op else op.copy(clusterId = null)
+                            }
+                        )
+                    }
+                    val outcome = storageManager.withDiaryDirLock(dir) {
+                        patchApplier.apply(
+                            diaryDir = dir,
+                            mode = type,
+                            payload = payloadForType,
+                            recentMessages = recentMessages,
+                            messagesDelta = messagesDelta,
+                            promptEstimatedTokens = promptEstimatedTokens,
+                            usedRetry = usedRetry
+                        )
+                    }
+                    if (type == readType || writeMode != DiaryWriteMode.ALL) {
+                        saveLastReport(dir, outcome.report)
+                    }
+                    invalidateCachesFor(chatId, type, dirtyClusterIds = outcome.dirtyClusterIds)
+                    if (type == readType || primaryReport == null) {
+                        primaryReport = outcome.report
+                        primaryManifest = outcome.manifest
+                    }
+                } catch (c: kotlinx.coroutines.CancellationException) {
+                    throw c
+                } catch (e: Exception) {
+                    if (type == readType || writeMode != DiaryWriteMode.ALL) {
+                        primaryFailure = e
+                    } else {
+                        nonPrimaryFailures.add("${type.id}: ${e.message ?: e.javaClass.simpleName}")
+                    }
                 }
-                if (type == readType || writeMode != DiaryWriteMode.ALL) {
-                    saveLastReport(dir, outcome.report)
-                }
-                invalidateCachesFor(chatId, type, dirtyClusterIds = outcome.dirtyClusterIds)
-                if (type == readType || primaryReport == null) {
-                    primaryReport = outcome.report
-                    primaryManifest = outcome.manifest
-                }
+            }
+            if (primaryFailure != null) {
+                return@withContext Result.failure(primaryFailure!!)
+            }
+            if (nonPrimaryFailures.isNotEmpty()) {
+                DiagnosticsLogStore.warn(
+                    "DiaryStorage",
+                    "Частичные ошибки при обновлении ALL-дневников: ${nonPrimaryFailures.joinToString("; ")}"
+                )
             }
 
             val finalReport = primaryReport ?: DiaryConsolidationReport(

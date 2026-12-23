@@ -254,7 +254,9 @@ class MemoryPatchApplier(
                                 if (applyBidirectionalLinks(targetId, effectiveOp.links) > 0) linkCount++
                             }
                         }
-                    } else if (groundedFacts.isNotEmpty() && !(mode == DiaryType.FAST && manifestEntries.size >= FAST_MODE_MAX_CLUSTERS)) {
+                    } else if (groundedFacts.isNotEmpty() &&
+                        !((mode == DiaryType.FAST || mode == DiaryType.SMART_FAST) && manifestEntries.size >= FAST_MODE_MAX_CLUSTERS)
+                    ) {
                         // Если MERGE ссылался на несуществующий кластер — создаём новый через общую логику дедупликации
                         val newCluster = createNewCluster(
                             nextNumericId = nextNumericId++,
@@ -513,7 +515,7 @@ class MemoryPatchApplier(
         currentEntries: List<ManifestClusterEntry>,
         processedMessages: Int
     ): DiaryCluster {
-        val newId = "C%02d".format(nextNumericId)
+        val newId = String.format(java.util.Locale.US, "C%02d", nextNumericId)
         val cleanTitle = op.title?.takeIf { it.isNotBlank() } ?: "Заметки $newId"
         val cleanTopic = op.topic?.takeIf { it.isNotBlank() } ?: DiaryCodec.inferDomain(cleanTitle)
         val formattedLines = facts
@@ -746,7 +748,7 @@ class MemoryPatchApplier(
                     "- [T] ${clean.take(90)}"
                 } else if (alreadyAtomic || canonicalBody.startsWith("[")) {
                     "- ${canonicalBody.take(220)}"
-                } else if (importance == FactImportance.HIGH && !clean.contains("(+20")) {
+                } else if (importance == FactImportance.HIGH && !DATE_SUFFIX_REGEX.containsMatchIn(clean)) {
                     "- $clean (+$datePeriod)"
                 } else {
                     "- ${clean.take(180)}"
@@ -756,7 +758,7 @@ class MemoryPatchApplier(
                 when (importance) {
                     FactImportance.LOW -> "- [T: ${clean.take(72)}]"
                     FactImportance.MEDIUM -> "- ${canonicalBody.take(220)}"
-                    FactImportance.HIGH -> if (canonicalBody.startsWith("[") || clean.contains("(+20")) {
+                    FactImportance.HIGH -> if (canonicalBody.startsWith("[") || DATE_SUFFIX_REGEX.containsMatchIn(clean)) {
                         "- ${canonicalBody.take(240)}"
                     } else {
                         "- $clean (+$datePeriod)"
@@ -764,14 +766,16 @@ class MemoryPatchApplier(
                 }
             }
             DiaryType.DETAILED -> {
-                if (canonicalBody.startsWith("[") || clean.contains("(+20")) "- $canonicalBody" else "- $clean (+$datePeriod)"
+                if (canonicalBody.startsWith("[") || DATE_SUFFIX_REGEX.containsMatchIn(clean)) "- $canonicalBody" else "- $clean (+$datePeriod)"
             }
         }
     }
 
     private fun extractFactAttributeKey(line: String): String? {
         val clean = line.trim().removePrefix("- ").trim()
-            .removePrefix("[W:HIGH]").removePrefix("[W:MED]").removePrefix("[W:LOW]").trim()
+            .removePrefix("[W:HIGH]").removePrefix("[W:MED]").removePrefix("[W:LOW]")
+            .removePrefix("[HIGH]").removePrefix("[MED]").removePrefix("[LOW]")
+            .trim()
             .substringBefore("[prev:").trim()
         if (clean.startsWith("[") && clean.contains("|")) {
             val segments = clean.removePrefix("[").substringBefore("]").split("|").map { it.trim() }
@@ -791,6 +795,7 @@ class MemoryPatchApplier(
         val stripped = oldLine.trim()
             .removePrefix("- ")
             .removePrefix("[W:HIGH]").removePrefix("[W:MED]").removePrefix("[W:LOW]")
+            .removePrefix("[HIGH]").removePrefix("[MED]").removePrefix("[LOW]")
             .substringBefore("[prev:")
             .trim()
             .removeSurrounding("[", "]")
@@ -806,10 +811,10 @@ class MemoryPatchApplier(
         val trimmed = fact.trim().lowercase()
         if (trimmed.isEmpty()) return false
         if (FORBIDDEN_TEMPLATE_ECHOES.any { trimmed.contains(it) }) return false
+        if (confidence >= 0.92) return true
         val factStems = extractStems(trimmed)
         if (factStems.isEmpty()) return true
-        val hasOverlap = factStems.any { it in dialogStems }
-        return hasOverlap || confidence >= 0.92
+        return factStems.any { it in dialogStems }
     }
 
     private fun hasExplicitSaveRequest(text: String): Boolean {
@@ -834,6 +839,7 @@ class MemoryPatchApplier(
 
     companion object {
         private const val FAST_MODE_MAX_CLUSTERS = 8
+        private val DATE_SUFFIX_REGEX = Regex("""\(\+20\d{2}(?:-\d{2})?(?:-\d{2})?\)""")
         private val FORBIDDEN_TEMPLATE_ECHOES = setOf(
             "новый или уточнённый факт",
             "название темы",

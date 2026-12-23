@@ -45,14 +45,14 @@ class DiaryIndexer(
         val bm25File = storageManager.bm25IndexFile(diaryDir)
         val shouldBuildBm25 = type.usesInvertedIndex || manifest.entries.size >= 3
         if (shouldBuildBm25) {
-            if (forceFullBm25 || !bm25File.exists() || dirtyClusterIds.isEmpty()) {
+            if (forceFullBm25 || !bm25File.exists()) {
                 val allLoaded = if (changedClusters.size == manifest.entries.size) {
                     changedClusters
                 } else {
                     storageManager.hydrateAllClusters(diaryDir, type, manifest)
                 }
                 DiaryCodec.writeInvertedIndex(bm25File, allLoaded)
-            } else {
+            } else if (dirtyClusterIds.isNotEmpty()) {
                 // Инкрементальное обновление BM25 строго по затронутым кластерам
                 val dirtySet = dirtyClusterIds.map { it.uppercase() }.toSet()
                 val validIds = manifest.entries.map { it.clusterId.uppercase() }.toSet()
@@ -64,6 +64,8 @@ class DiaryIndexer(
                     validClusterIds = validIds
                 )
             }
+        } else if (bm25File.exists() && manifest.entries.isEmpty()) {
+            storageManager.deleteFileLocked(bm25File)
         }
         return totalIndexSizeBytes(diaryDir)
     }
@@ -101,7 +103,8 @@ class DiaryIndexer(
             .filter { it.isFile && it.extension.equals("txt", ignoreCase = true) }
             .forEach { file ->
                 val rel = file.relativeTo(diaryDir).invariantSeparatorsPath
-                if (rel == ClusterStorageManager.MEMORY_INDEX_FILE_NAME ||
+                if (rel.startsWith("${ClusterStorageManager.LOGS_DIR_NAME}/") ||
+                    rel == ClusterStorageManager.MEMORY_INDEX_FILE_NAME ||
                     (rel == ClusterStorageManager.LEGACY_DIARY_FILE_NAME &&
                         (!storageManager.isSingleFileMode(type) || storageManager.singleDiaryFile(diaryDir).exists()))
                 ) {
@@ -117,7 +120,15 @@ class DiaryIndexer(
                     shardPaths.add(rel)
                     doc.clusters.forEach { cluster ->
                         if (cluster.lines.isNotEmpty() || cluster.summaryLines.isNotEmpty()) {
-                            discoveredClusters[cluster.id.uppercase()] = cluster.copy(
+                            val key = cluster.id.uppercase()
+                            val existing = discoveredClusters[key]
+                            if (existing != null && existing.shardFileName != rel) {
+                                DiagnosticsLogStore.warn(
+                                    "DiaryIndexer",
+                                    "Дубликат clusterId=$key в шардах ${existing.shardFileName} и $rel"
+                                )
+                            }
+                            discoveredClusters[key] = cluster.copy(
                                 shardFileName = rel
                             )
                         }

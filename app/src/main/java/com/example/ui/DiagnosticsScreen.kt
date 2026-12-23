@@ -21,7 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -161,139 +161,204 @@ fun DiagnosticsScreen(
                 .padding(innerPadding),
             contentAlignment = Alignment.TopCenter
         ) {
-            Column(
+            LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
                     .widthIn(max = 760.dp)
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .testTag("diagnostics_log_list"),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(0.dp)
             ) {
-                LastRunMetricsCard(metrics = snapshot.lastMetrics)
+                item(key = "diagnostics_metrics") {
+                    LastRunMetricsCard(metrics = snapshot.lastMetrics)
+                    Spacer(Modifier.height(12.dp))
+                }
 
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val filterLabel = if (snapshot.errorCount > 0) {
-                        "${stringResource(R.string.diagnostics_filter_errors)} (${snapshot.errorCount})"
-                    } else {
-                        stringResource(R.string.diagnostics_filter_errors)
-                    }
-                    FilterChip(
-                        selected = onlyErrors,
-                        onClick = { onlyErrors = !onlyErrors },
-                        label = {
-                            Text(
-                                text = filterLabel,
-                                maxLines = 1
+                item(key = "diagnostics_controls") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val filterLabel = if (snapshot.errorCount > 0) {
+                                "${stringResource(R.string.diagnostics_filter_errors)} (${snapshot.errorCount})"
+                            } else {
+                                stringResource(R.string.diagnostics_filter_errors)
+                            }
+                            FilterChip(
+                                selected = onlyErrors,
+                                onClick = { onlyErrors = !onlyErrors },
+                                label = {
+                                    Text(
+                                        text = filterLabel,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                leadingIcon = if (snapshot.errorCount > 0) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Outlined.ErrorOutline,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("diagnostics_filter_errors_chip")
                             )
-                        },
-                        leadingIcon = if (snapshot.errorCount > 0) {
-                            {
+
+                            Spacer(Modifier.weight(1f))
+
+                            Text(
+                                text = if (onlyErrors) {
+                                    "${displayedLogs.size} из ${snapshot.logs.size}"
+                                } else {
+                                    "${displayedLogs.size} / ${DiagnosticsLogStore.MAX_LOG_ENTRIES}"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    scope.launch {
+                                        val text = DiagnosticsLogStore.formatAllForClipboardAsync(onlyErrors = onlyErrors)
+                                        clipboard.setText(AnnotatedString(text))
+                                        snackbarHostState.showSnackbar(copiedMessage)
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("diagnostics_copy_all_button"),
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
                                 Icon(
-                                    imageVector = Icons.Outlined.ErrorOutline,
+                                    imageVector = Icons.Outlined.ContentCopy,
                                     contentDescription = null,
                                     modifier = Modifier.size(18.dp)
                                 )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.diagnostics_copy_all),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
-                        } else {
-                            null
-                        },
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("diagnostics_filter_errors_chip")
-                    )
 
-                    Button(
-                        onClick = {
-                            scope.launch {
-                                val text = DiagnosticsLogStore.formatAllForClipboardAsync(onlyErrors = onlyErrors)
-                                clipboard.setText(AnnotatedString(text))
-                                snackbarHostState.showSnackbar(copiedMessage)
+                            OutlinedButton(
+                                onClick = {
+                                    onClearLogs()
+                                    scope.launch { snackbarHostState.showSnackbar(clearedMessage) }
+                                },
+                                enabled = snapshot.logs.isNotEmpty() || snapshot.lastMetrics != null,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("diagnostics_clear_button"),
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.DeleteOutline,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.diagnostics_clear),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
-                        },
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("diagnostics_copy_all_button"),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.ContentCopy,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(text = stringResource(R.string.diagnostics_copy_all))
-                    }
+                        }
 
-                    OutlinedButton(
-                        onClick = {
-                            onClearLogs()
-                            scope.launch { snackbarHostState.showSnackbar(clearedMessage) }
-                        },
-                        enabled = snapshot.logs.isNotEmpty() || snapshot.lastMetrics != null,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("diagnostics_clear_button"),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.DeleteOutline,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
+                        Text(
+                            text = if (onlyErrors) {
+                                "Ошибки в буфере: ${displayedLogs.size} из ${snapshot.logs.size} записей"
+                            } else {
+                                "Журнал событий (кольцевой буфер): ${displayedLogs.size} / ${DiagnosticsLogStore.MAX_LOG_ENTRIES}"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Spacer(Modifier.width(6.dp))
-                        Text(text = stringResource(R.string.diagnostics_clear))
                     }
+                    Spacer(Modifier.height(8.dp))
                 }
 
-                Text(
-                    text = if (onlyErrors) {
-                        "Ошибки: ${displayedLogs.size} из ${snapshot.logs.size} записей"
-                    } else {
-                        "Записей в кольцевом буфере: ${displayedLogs.size} / ${DiagnosticsLogStore.MAX_LOG_ENTRIES}"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                ) {
-                    if (displayedLogs.isEmpty()) {
-                        Box(
+                if (displayedLogs.isEmpty()) {
+                    item(key = "diagnostics_empty_logs") {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = RoundedCornerShape(18.dp),
                             modifier = Modifier
-                                .fillMaxSize()
-                                .padding(24.dp),
-                            contentAlignment = Alignment.Center
+                                .fillMaxWidth()
+                                .heightIn(min = 160.dp)
                         ) {
-                            Text(
-                                text = stringResource(R.string.diagnostics_logs_empty),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(24.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.diagnostics_logs_empty),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
-                    } else {
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .testTag("diagnostics_log_list"),
-                            contentPadding = PaddingValues(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                    }
+                } else {
+                    itemsIndexed(
+                        items = displayedLogs,
+                        key = { _, entry -> entry.id }
+                    ) { index, entry ->
+                        val isFirst = index == 0
+                        val isLast = index == displayedLogs.lastIndex
+                        val containerShape = when {
+                            isFirst && isLast -> RoundedCornerShape(18.dp)
+                            isFirst -> RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp)
+                            isLast -> RoundedCornerShape(bottomStart = 18.dp, bottomEnd = 18.dp)
+                            else -> RoundedCornerShape(0.dp)
+                        }
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = containerShape,
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            items(
-                                items = displayedLogs,
-                                key = { it.id }
-                            ) { entry ->
+                            Box(
+                                modifier = Modifier.padding(
+                                    start = 12.dp,
+                                    end = 12.dp,
+                                    top = if (isFirst) 12.dp else 4.dp,
+                                    bottom = if (isLast) 12.dp else 4.dp
+                                )
+                            ) {
                                 DiagnosticsLogRow(entry = entry)
                             }
                         }
                     }
+                }
+
+                item(key = "diagnostics_bottom_spacer") {
+                    Spacer(Modifier.height(16.dp))
                 }
             }
         }
@@ -324,9 +389,13 @@ private fun LastRunMetricsCard(metrics: InferenceMetricsRecord?) {
                 Text(
                     text = stringResource(R.string.diagnostics_last_run_title),
                     style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
                 if (metrics != null) {
+                    Spacer(Modifier.width(8.dp))
                     StatusBadge(status = metrics.status)
                 }
             }
@@ -617,12 +686,17 @@ private fun MetricPill(
             Text(
                 text = "$label:",
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false
             )
             Text(
                 text = value,
                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -659,7 +733,9 @@ private fun DiagnosticsLogRow(entry: DiagnosticsLogEntry) {
                 Text(
                     text = formattedTime,
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false
                 )
                 Surface(
                     color = levelBg,
@@ -669,6 +745,8 @@ private fun DiagnosticsLogRow(entry: DiagnosticsLogEntry) {
                         text = entry.level.label,
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = levelFg,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                 }
@@ -677,7 +755,8 @@ private fun DiagnosticsLogRow(entry: DiagnosticsLogEntry) {
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
             }
             SelectionContainer {

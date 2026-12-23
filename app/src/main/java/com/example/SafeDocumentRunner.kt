@@ -36,7 +36,8 @@ class SafeDocumentRunner private constructor(
     ) -> LlmCallResult,
     private val onReleaseSession: () -> Unit = {},
     private val getMaxNumTokens: () -> Int = { TokenEstimator.MAX_CONTEXT_TOKENS },
-    private val getThinkingEnabled: () -> Boolean = { false }
+    private val getThinkingEnabled: () -> Boolean = { false },
+    private val alreadySanitizedStream: Boolean = false
 ) {
 
     constructor(
@@ -97,7 +98,8 @@ class SafeDocumentRunner private constructor(
         },
         onReleaseSession = { llmEngine.releaseReusableSession() },
         getMaxNumTokens = { llmEngine.getEffectiveMaxNumTokens() },
-        getThinkingEnabled = { llmEngine.getActiveEffectiveThinking() }
+        getThinkingEnabled = { llmEngine.getActiveEffectiveThinking() },
+        alreadySanitizedStream = llmEngine is LocalLlmManager
     )
 
     enum class StepStatus(val logName: String) {
@@ -184,11 +186,15 @@ class SafeDocumentRunner private constructor(
 
         val sanitizedStreamPartial: suspend (String) -> Unit = { partial ->
             if (partial.isNotEmpty()) {
-                val parsed = ResponseSanitizer.splitThinkingAndAnswer(partial, isStreaming = true)
-                if (parsed.thinkingText.isNotEmpty()) {
-                    onPartialThinking(parsed.thinkingText)
+                if (alreadySanitizedStream) {
+                    onPartialText(partial)
+                } else {
+                    val parsed = ResponseSanitizer.splitThinkingAndAnswer(partial, isStreaming = true)
+                    if (parsed.thinkingText.isNotEmpty()) {
+                        onPartialThinking(parsed.thinkingText)
+                    }
+                    onPartialText(parsed.answerText)
                 }
-                onPartialText(parsed.answerText)
             }
         }
 
@@ -1680,8 +1686,21 @@ class SafeDocumentRunner private constructor(
                 stage = TokenEstimator.PromptStage.FINAL
             )
         ) {
-            val nextLen = (sb.length * 0.85).toInt().coerceAtLeast(140)
-            sb.setLength(nextLen)
+            var nextLen = (sb.length * 0.85).toInt().coerceAtLeast(140)
+            // Не разрываем суррогатные пары UTF-16 и по возможности режем по границе строки/пробела
+            if (nextLen in 1 until sb.length && Character.isLowSurrogate(sb[nextLen])) {
+                nextLen--
+            }
+            val snapFloor = (nextLen * 0.90).toInt().coerceAtLeast(140)
+            var snapped = nextLen
+            for (i in nextLen downTo snapFloor) {
+                val ch = sb[i - 1]
+                if (ch == '\n' || ch == ' ') {
+                    snapped = i
+                    break
+                }
+            }
+            sb.setLength(snapped.coerceAtLeast(1))
         }
         summary = sb.toString().trim()
         if (!TokenEstimator.fitsWithinBudget(
@@ -1830,7 +1849,7 @@ class SafeDocumentRunner private constructor(
             if (idx < 0) return false
             val clauseStart = findClauseBoundaryBefore(lowerQuery, idx)
             val clausePrefix = lowerQuery.substring(clauseStart, idx)
-            val nearStart = (idx - 14).coerceAtLeast(clauseStart)
+            val nearStart = (idx - 20).coerceAtLeast(clauseStart)
             val nearPrefix = lowerQuery.substring(nearStart, idx)
             val isNegated = NEGATION_PREFIX_REGEX.containsMatchIn(nearPrefix) ||
                 CLAUSE_NEGATION_REGEX.containsMatchIn(clausePrefix.trimStart())
@@ -1941,11 +1960,8 @@ class SafeDocumentRunner private constructor(
         }
     }
 
-    private fun isStatusCode8(error: Throwable): Boolean {
-        val msg = error.localizedMessage.orEmpty()
-        return msg.contains("Status Code: 8", ignoreCase = true) ||
-            msg.contains("Status Code 8", ignoreCase = true)
-    }
+    private fun isStatusCode8(error: Throwable): Boolean =
+        LocalLlmManager.parseStatusCode(error.localizedMessage.orEmpty()) == 8
 
     private fun elapsedMsSince(startNs: Long): Long =
         ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)

@@ -168,12 +168,13 @@ object DiarySearchEngine {
                 matched.add(cid)
             }
 
-            // Точное совпадение даты / кода / версии в метаданных
+            // Точное совпадение даты / кода / версии в метаданных по границе слова (чтобы C1 не совпадал с C10)
             exactSignals.forEach { sig ->
+                val sigRegex = Regex("""(?<![а-яёa-z0-9])${Regex.escape(sig)}(?![а-яёa-z0-9])""", RegexOption.IGNORE_CASE)
                 val inDate = entry.updatedAtIso.startsWith(sig, ignoreCase = true)
-                val inEntOrAlias = entry.entities.any { it.contains(sig, ignoreCase = true) } ||
-                    entry.aliases.any { it.contains(sig, ignoreCase = true) } ||
-                    entry.title.contains(sig, ignoreCase = true)
+                val inEntOrAlias = entry.entities.any { sigRegex.containsMatchIn(it) } ||
+                    entry.aliases.any { sigRegex.containsMatchIn(it) } ||
+                    sigRegex.containsMatchIn(entry.title)
                 if (inDate) {
                     bonus += 3.0
                     matched.add(sig)
@@ -342,18 +343,28 @@ object DiarySearchEngine {
             val k1 = 1.5
             val b = 0.75
 
-            // Точные попадания и попадания по нормализованной основе (лемме)
+            // Точные попадания и попадания по нормализованной основе (лемме) без двойного учёта одного слова
             val matchedIndexTerms = linkedMapOf<String, Double>()
+            val matchedLemmas = hashSetOf<String>()
             candidateTerms.forEach { term ->
                 if (termsObj.has(term)) {
-                    matchedIndexTerms[term] = if (term in rawTokens) 1.0 else 0.85
+                    val isExact = term in rawTokens
+                    val lemma = normalizeLemma(term)
+                    if (isExact) {
+                        matchedIndexTerms[term] = 1.0
+                        matchedLemmas.add(lemma)
+                    } else if (lemma !in matchedLemmas) {
+                        matchedIndexTerms[term] = 0.85
+                        matchedLemmas.add(lemma)
+                    }
                 }
             }
-            if (matchedIndexTerms.size < candidateTerms.size) {
+            val missingLemmas = queryLemmas - matchedLemmas
+            if (missingLemmas.isNotEmpty() && termsObj.length() <= MAX_VOCAB_FOR_LEMMA_SCAN) {
                 termsObj.keys().forEach { idxTerm ->
                     if (idxTerm in matchedIndexTerms) return@forEach
                     val idxLemma = normalizeLemma(idxTerm)
-                    if (idxLemma in queryLemmas) {
+                    if (idxLemma in missingLemmas) {
                         matchedIndexTerms[idxTerm] = 0.78
                     }
                 }
@@ -377,4 +388,6 @@ object DiarySearchEngine {
             emptyMap()
         }
     }
+
+    private const val MAX_VOCAB_FOR_LEMMA_SCAN = 20_000
 }

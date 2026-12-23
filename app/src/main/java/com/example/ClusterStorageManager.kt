@@ -561,30 +561,36 @@ class ClusterStorageManager(
         if (isSingleFileMode(type)) {
             return Result.failure(IllegalStateException("В однофайловом режиме перенос между шардами не требуется"))
         }
-        val manifest = loadManifest(diaryDir, type)
-        val entry = manifest.entries.firstOrNull { it.clusterId.equals(clusterId, ignoreCase = true) }
-            ?: return Result.failure(IllegalArgumentException("Кластер $clusterId не найден"))
-        if (entry.filePath == targetFilePath && entry.tier == newTier) {
-            return Result.success(manifest)
+        val safeTarget = resolveSafeFile(diaryDir, targetFilePath)
+            ?: return Result.failure(IllegalArgumentException("Некорректный путь к целевому файлу: $targetFilePath"))
+        val normalizedTarget = relativePath(diaryDir, safeTarget)
+
+        return withDiaryDirLock(diaryDir) {
+            val manifest = loadManifest(diaryDir, type)
+            val entry = manifest.entries.firstOrNull { it.clusterId.equals(clusterId, ignoreCase = true) }
+                ?: return@withDiaryDirLock Result.failure(IllegalArgumentException("Кластер $clusterId не найден"))
+            if (entry.filePath == normalizedTarget && entry.tier == newTier) {
+                return@withDiaryDirLock Result.success(manifest)
+            }
+
+            val cluster = readClusterById(diaryDir, type, manifest, entry.clusterId)
+                ?: return@withDiaryDirLock Result.failure(IllegalStateException("Не удалось прочитать тело кластера ${entry.clusterId}"))
+
+            val movedCluster = cluster.copy(
+                shardFileName = normalizedTarget,
+                tier = newTier,
+                updatedAtMillis = System.currentTimeMillis()
+            )
+            val (updatedManifest, _) = persistClusterUpdates(
+                diaryDir = diaryDir,
+                type = type,
+                processedMessages = manifest.processedMessages,
+                updatedClustersById = mapOf(movedCluster.id to movedCluster),
+                existingManifest = manifest,
+                dirtyClusterIds = setOf(movedCluster.id)
+            )
+            Result.success(updatedManifest)
         }
-
-        val cluster = readClusterById(diaryDir, type, manifest, entry.clusterId)
-            ?: return Result.failure(IllegalStateException("Не удалось прочитать тело кластера ${entry.clusterId}"))
-
-        val movedCluster = cluster.copy(
-            shardFileName = targetFilePath,
-            tier = newTier,
-            updatedAtMillis = System.currentTimeMillis()
-        )
-        val (updatedManifest, _) = persistClusterUpdates(
-            diaryDir = diaryDir,
-            type = type,
-            processedMessages = manifest.processedMessages,
-            updatedClustersById = mapOf(movedCluster.id to movedCluster),
-            existingManifest = manifest,
-            dirtyClusterIds = setOf(movedCluster.id)
-        )
-        return Result.success(updatedManifest)
     }
 
     /**
@@ -916,44 +922,54 @@ class ClusterStorageManager(
             ?: return Result.failure(IllegalArgumentException("Некорректный путь к файлу: $relativePath"))
 
         return try {
-            val clean = newContent.trim()
-            if (relativePath == MEMORY_INDEX_FILE_NAME) {
-                writeAtomicText(file, clean)
-                return Result.success(loadManifest(diaryDir, type))
-            }
-
-            if (clean.isEmpty()) {
-                deleteFileLocked(file)
-                val manifest = loadManifest(diaryDir, type)
-                val remainingEntries = manifest.entries.filterNot { it.filePath == relativePath }
-                val updatedManifest = manifest.copy(
-                    updatedAtIso = DiaryCodec.todayIso(),
-                    entries = remainingEntries
-                )
-                writeAtomicText(manifestFile(diaryDir), DiaryManifest.toJson(updatedManifest))
-                if (!isSingleFileMode(type)) {
-                    writeAtomicText(textIndexFile(diaryDir), DiaryManifest.serializeCompactTextIndex(updatedManifest))
+            withDiaryDirLock(diaryDir) {
+                val clean = newContent.trim()
+                if (relativePath == MEMORY_INDEX_FILE_NAME) {
+                    writeAtomicText(file, clean)
+                    return@withDiaryDirLock Result.success(loadManifest(diaryDir, type))
                 }
-                return Result.success(updatedManifest)
-            }
 
-            val parsedDoc = DiaryCodec.parseDocument(clean, type)
-            val currentManifest = loadManifest(diaryDir, type)
-            val editedClusters = parsedDoc.clusters.associate { c ->
-                c.id to c.copy(shardFileName = relativePath, updatedAtMillis = System.currentTimeMillis())
+                if (clean.isEmpty()) {
+                    deleteFileLocked(file)
+                    val manifest = loadManifest(diaryDir, type)
+                    val removedIds = manifest.entries
+                        .filter { it.filePath == relativePath }
+                        .map { it.clusterId }
+                        .toSet()
+                    val remainingEntries = manifest.entries.filterNot { it.filePath == relativePath }
+                    val updatedManifest = manifest.copy(
+                        updatedAtIso = DiaryCodec.todayIso(),
+                        entries = remainingEntries
+                    )
+                    indexer.writeAllIndexArtifacts(
+                        diaryDir = diaryDir,
+                        type = type,
+                        manifest = updatedManifest,
+                        changedClusters = emptyList(),
+                        dirtyClusterIds = removedIds,
+                        forceFullBm25 = removedIds.isEmpty()
+                    )
+                    return@withDiaryDirLock Result.success(updatedManifest)
+                }
+
+                val parsedDoc = DiaryCodec.parseDocument(clean, type)
+                val currentManifest = loadManifest(diaryDir, type)
+                val editedClusters = parsedDoc.clusters.associate { c ->
+                    c.id to c.copy(shardFileName = relativePath, updatedAtMillis = System.currentTimeMillis())
+                }
+                val cleanedOld = currentManifest.copy(
+                    entries = currentManifest.entries.filterNot { it.filePath == relativePath && it.clusterId !in editedClusters }
+                )
+                val (nextManifest, _) = persistClusterUpdates(
+                    diaryDir = diaryDir,
+                    type = type,
+                    processedMessages = maxOf(currentManifest.processedMessages, parsedDoc.processedMessages),
+                    updatedClustersById = editedClusters,
+                    existingManifest = cleanedOld,
+                    dirtyClusterIds = editedClusters.keys
+                )
+                Result.success(nextManifest)
             }
-            val cleanedOld = currentManifest.copy(
-                entries = currentManifest.entries.filterNot { it.filePath == relativePath && it.clusterId !in editedClusters }
-            )
-            val (nextManifest, _) = persistClusterUpdates(
-                diaryDir = diaryDir,
-                type = type,
-                processedMessages = maxOf(currentManifest.processedMessages, parsedDoc.processedMessages),
-                updatedClustersById = editedClusters,
-                existingManifest = cleanedOld,
-                dirtyClusterIds = editedClusters.keys
-            )
-            Result.success(nextManifest)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -1038,9 +1054,13 @@ class ClusterStorageManager(
             resolveSafeFile(diaryDir, rel)?.takeIf { it.exists() }?.let { return it }
         }
         diaryDir.walkTopDown()
-            .filter { it.isFile && it.extension.equals("txt", ignoreCase = true) }
+            .filter { file ->
+                if (!file.isFile || !file.extension.equals("txt", ignoreCase = true)) return@filter false
+                val rel = runCatching { file.relativeTo(diaryDir).invariantSeparatorsPath }.getOrDefault("")
+                !rel.startsWith("$LOGS_DIR_NAME/")
+            }
             .forEach { file ->
-                if (file.readText(Charsets.UTF_8).contains("[${cluster.id}]")) return file
+                if (readFileTextLocked(file).contains("[${cluster.id}]")) return file
             }
         return null
     }
@@ -1097,6 +1117,10 @@ internal fun writeAtomicTextFile(file: File, content: String) {
             runCatching { fos.fd.sync() }
         }
         if (!tmpFile.renameTo(file)) {
+            DiagnosticsLogStore.warn(
+                "ClusterStorage",
+                "Атомарное переименование ${tmpFile.name} -> ${file.name} не удалось; используется резервное копирование"
+            )
             tmpFile.copyTo(file, overwrite = true)
             tmpFile.delete()
         }

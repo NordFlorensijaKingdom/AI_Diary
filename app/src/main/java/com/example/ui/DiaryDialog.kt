@@ -32,17 +32,16 @@ import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuAnchorType
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -68,6 +67,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -198,7 +199,8 @@ fun DiaryEditorDialog(
                         text = {
                             Text(
                                 text = stringResource(R.string.diary_tab_files),
-                                maxLines = 2,
+                                maxLines = 1,
+                                softWrap = false,
                                 overflow = TextOverflow.Ellipsis,
                                 textAlign = TextAlign.Center
                             )
@@ -211,7 +213,8 @@ fun DiaryEditorDialog(
                         text = {
                             Text(
                                 text = stringResource(R.string.diary_tab_settings),
-                                maxLines = 2,
+                                maxLines = 1,
+                                softWrap = false,
                                 overflow = TextOverflow.Ellipsis,
                                 textAlign = TextAlign.Center
                             )
@@ -278,7 +281,12 @@ fun DiaryEditorDialog(
                             .testTag("diary_close_footer_button"),
                         shape = RoundedCornerShape(14.dp)
                     ) {
-                        Text(stringResource(R.string.action_close))
+                        Text(
+                            text = stringResource(R.string.action_close),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
@@ -310,7 +318,12 @@ fun DiaryEditorDialog(
                     },
                     modifier = Modifier.testTag("diary_clear_confirm_button")
                 ) {
-                    Text(stringResource(R.string.action_delete))
+                    Text(
+                        text = stringResource(R.string.action_delete),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             },
             dismissButton = {
@@ -318,7 +331,12 @@ fun DiaryEditorDialog(
                     onClick = { showClearConfirm = false },
                     modifier = Modifier.testTag("diary_clear_cancel_button")
                 ) {
-                    Text(stringResource(R.string.action_cancel))
+                    Text(
+                        text = stringResource(R.string.action_cancel),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         )
@@ -445,11 +463,21 @@ private fun DiaryFilesAndClustersTab(
                 color = MaterialTheme.colorScheme.primary
             )
             Spacer(Modifier.width(8.dp))
-            Text(stringResource(R.string.subtitle_updating_diary))
+            Text(
+                text = stringResource(R.string.subtitle_updating_diary),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
         } else {
             Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
-            Text(stringResource(R.string.action_update_diary_now))
+            Text(
+                text = stringResource(R.string.action_update_diary_now),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 
@@ -468,7 +496,10 @@ private fun DiaryFilesAndClustersTab(
         Spacer(Modifier.width(6.dp))
         Text(
             text = stringResource(R.string.diary_action_reindex),
-            style = MaterialTheme.typography.labelMedium
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 
@@ -488,6 +519,9 @@ private fun DiaryFilesAndClustersTab(
         Text(
             text = stringResource(R.string.diary_action_verify),
             style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center
         )
     }
@@ -701,6 +735,8 @@ private fun ClusterMetadataCard(
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                         )
                     }
@@ -902,15 +938,21 @@ private fun DiarySettingsTab(
     ) {
         Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(8.dp))
-        Text(stringResource(R.string.action_update_diary_now))
+        Text(
+            text = stringResource(R.string.action_update_diary_now),
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 
     Spacer(Modifier.height(14.dp))
 
-    ExposedDropdownMenuBox(
-        expanded = readDropdownExpanded && diaryEnabled,
-        onExpandedChange = { if (diaryEnabled) onReadDropdownExpandedChange(it) }
-    ) {
+    var readFieldWidthPx by remember { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+    val readPopupWidth = if (readFieldWidthPx > 0) with(density) { readFieldWidthPx.toDp() } else null
+
+    Box(modifier = Modifier.fillMaxWidth()) {
         OutlinedTextField(
             value = "${activeReadType.title} (${activeReadType.limitLabel})",
             onValueChange = {},
@@ -919,54 +961,95 @@ private fun DiarySettingsTab(
             label = { Text("Тип дневника") },
             supportingText = { Text(activeReadType.strategySummary) },
             trailingIcon = {
-                ExposedDropdownMenuDefaults.TrailingIcon(
-                    expanded = readDropdownExpanded && diaryEnabled
+                Icon(
+                    imageVector = if (readDropdownExpanded && diaryEnabled) {
+                        Icons.Rounded.KeyboardArrowUp
+                    } else {
+                        Icons.Rounded.KeyboardArrowDown
+                    },
+                    contentDescription = null
                 )
             },
             modifier = Modifier
                 .fillMaxWidth()
-                .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
+                .onGloballyPositioned { coords -> readFieldWidthPx = coords.size.width }
                 .testTag("read_type_dropdown"),
             shape = RoundedCornerShape(14.dp)
         )
-        ExposedDropdownMenu(
+        // Прозрачный кликабельный слой поверх readOnly OutlinedTextField для надёжного открытия StyledAnchoredPopup
+        if (diaryEnabled) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .padding(bottom = 20.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable { onReadDropdownExpandedChange(!readDropdownExpanded) }
+            )
+        }
+        StyledAnchoredPopup(
             expanded = readDropdownExpanded && diaryEnabled,
-            onDismissRequest = { onReadDropdownExpandedChange(false) }
+            onDismissRequest = { onReadDropdownExpandedChange(false) },
+            placement = PopupAnchorPlacement.BELOW_OR_ABOVE,
+            exactWidth = readPopupWidth,
+            minWidth = 240.dp,
+            maxWidth = 420.dp,
+            verticalGap = 2.dp,
+            popupTestTag = "read_type_popup"
         ) {
             DiaryType.entries.forEach { type ->
-                DropdownMenuItem(
-                    text = {
-                        Column(modifier = Modifier.padding(vertical = 2.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = type.title,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Text(
-                                    text = type.limitLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    textAlign = TextAlign.End
-                                )
-                            }
-                            Text(
-                                text = type.strategySummary,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                val isCurrent = type == activeReadType
+                StyledPopupMenuItem(
+                    selected = isCurrent,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = if (isCurrent) Icons.Rounded.Check else Icons.Outlined.Book,
+                            contentDescription = null,
+                            tint = if (isCurrent) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(18.dp)
+                        )
                     },
                     onClick = {
                         onChangeReadType(type)
                         onReadDropdownExpandedChange(false)
                     },
                     modifier = Modifier.testTag("read_type_option_${type.id}")
-                )
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = type.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = if (isCurrent) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = type.limitLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            textAlign = TextAlign.End
+                        )
+                    }
+                    Text(
+                        text = type.strategySummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isCurrent) {
+                            MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
             }
         }
     }
@@ -1250,21 +1333,36 @@ private fun ChatRolePromptDialog(
                             onClick = { draftRole = "" },
                             modifier = Modifier.testTag("role_prompt_reset_button")
                         ) {
-                            Text(stringResource(R.string.action_reset), maxLines = 1)
+                            Text(
+                                text = stringResource(R.string.action_reset),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                     TextButton(
                         onClick = onDismiss,
                         modifier = Modifier.testTag("role_prompt_cancel_button")
                     ) {
-                        Text(stringResource(R.string.action_cancel), maxLines = 1)
+                        Text(
+                            text = stringResource(R.string.action_cancel),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                     Button(
                         onClick = { onSave(draftRole) },
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.testTag("role_prompt_save_button")
                     ) {
-                        Text(stringResource(R.string.action_save), maxLines = 1)
+                        Text(
+                            text = stringResource(R.string.action_save),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }

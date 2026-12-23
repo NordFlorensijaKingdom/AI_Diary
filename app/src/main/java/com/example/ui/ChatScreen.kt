@@ -49,7 +49,6 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Book
@@ -67,8 +66,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -146,7 +143,6 @@ fun ChatScreen(
     onRemoveAttachment: (String) -> Unit,
     onToggleThinking: (Boolean) -> Unit,
     onSelectInstalledModel: (String) -> Unit,
-    onPickModelFile: () -> Unit,
     onOpenDiary: () -> Unit,
     onUpdateDiaryNow: () -> Unit,
     onClearChat: () -> Unit,
@@ -392,7 +388,6 @@ fun ChatScreen(
                     onRemoveAttachment = onRemoveAttachment,
                     onToggleThinking = onToggleThinking,
                     onSelectInstalledModel = onSelectInstalledModel,
-                    onPickModelFile = onPickModelFile,
                     onSend = {
                         val trimmed = inputText.trim()
                         if ((trimmed.isNotEmpty() || uiState.pendingAttachments.isNotEmpty()) && uiState.canSend) {
@@ -527,12 +522,22 @@ fun ChatScreen(
                     },
                     modifier = Modifier.testTag("confirm_clear_chat_button")
                 ) {
-                    Text(stringResource(R.string.action_clear_chat))
+                    Text(
+                        text = stringResource(R.string.action_clear_chat),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showClearDialog = false }) {
-                    Text(stringResource(R.string.action_cancel))
+                    Text(
+                        text = stringResource(R.string.action_cancel),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         )
@@ -627,7 +632,12 @@ private fun CompactModelStrip(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.action_settings))
+                        Text(
+                            text = stringResource(R.string.action_settings),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
@@ -706,7 +716,10 @@ private fun EmptyChatView(
                 Spacer(Modifier.width(10.dp))
                 Text(
                     text = stringResource(R.string.action_connect_model),
-                    style = MaterialTheme.typography.labelLarge
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -736,7 +749,10 @@ private fun EmptyChatView(
                 } else {
                     stringResource(R.string.action_open_diary)
                 },
-                style = MaterialTheme.typography.labelLarge
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -1133,7 +1149,6 @@ private fun ChatComposer(
     onRemoveAttachment: (String) -> Unit,
     onToggleThinking: (Boolean) -> Unit,
     onSelectInstalledModel: (String) -> Unit,
-    onPickModelFile: () -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit
 ) {
@@ -1346,7 +1361,7 @@ private fun ChatComposer(
                         }
                         else -> stringResource(R.string.composer_model_none)
                     }
-                    val canOpenSelector = !isGenerating && !isModelLoading
+                    val canOpenSelector = !isGenerating && !isModelLoading && installedModels.isNotEmpty()
 
                     Row(
                         modifier = Modifier
@@ -1390,26 +1405,33 @@ private fun ChatComposer(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false)
                                 )
-                                Icon(
-                                    imageVector = if (modelMenuExpanded) {
-                                        Icons.Rounded.KeyboardArrowUp
-                                    } else {
-                                        Icons.Rounded.KeyboardArrowDown
-                                    },
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                                if (installedModels.isNotEmpty()) {
+                                    Icon(
+                                        imageVector = if (modelMenuExpanded) {
+                                            Icons.Rounded.KeyboardArrowUp
+                                        } else {
+                                            Icons.Rounded.KeyboardArrowDown
+                                        },
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
 
-                            DropdownMenu(
+                            StyledAnchoredPopup(
                                 expanded = modelMenuExpanded,
-                                onDismissRequest = { modelMenuExpanded = false }
+                                onDismissRequest = { modelMenuExpanded = false },
+                                placement = PopupAnchorPlacement.ABOVE,
+                                minWidth = 240.dp,
+                                maxWidth = 340.dp,
+                                popupTestTag = "composer_model_popup"
                             ) {
                                 installedModels.forEach { model ->
                                     val isCurrent = (modelState as? ModelState.Ready)?.filePath == model.path
                                     val roleBadge = resolvedBadges[model.path]
-                                    DropdownMenuItem(
+                                    StyledPopupMenuItem(
+                                        selected = isCurrent,
                                         leadingIcon = {
                                             Icon(
                                                 imageVector = if (isCurrent) Icons.Rounded.Check else Icons.Rounded.Memory,
@@ -1422,79 +1444,63 @@ private fun ChatComposer(
                                                 modifier = Modifier.size(18.dp)
                                             )
                                         },
-                                        text = {
-                                            Column {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                                ) {
-                                                    Text(
-                                                        text = model.fileName,
-                                                        style = MaterialTheme.typography.bodyMedium,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier.weight(1f, fill = false)
-                                                    )
-                                                    if (roleBadge != null) {
-                                                        Surface(
-                                                            color = if (roleBadge == ModelRoleBadge.FAST) {
-                                                                MaterialTheme.colorScheme.secondaryContainer
-                                                            } else {
-                                                                MaterialTheme.colorScheme.primaryContainer
-                                                            },
-                                                            shape = RoundedCornerShape(6.dp)
-                                                        ) {
-                                                            Text(
-                                                                text = roleBadge.label,
-                                                                style = MaterialTheme.typography.labelSmall,
-                                                                color = if (roleBadge == ModelRoleBadge.FAST) {
-                                                                    MaterialTheme.colorScheme.onSecondaryContainer
-                                                                } else {
-                                                                    MaterialTheme.colorScheme.onPrimaryContainer
-                                                                },
-                                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                                Text(
-                                                    text = formatCompactModelSize(model.sizeBytes),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                        },
                                         onClick = {
                                             modelMenuExpanded = false
                                             onSelectInstalledModel(model.path)
                                         },
                                         modifier = Modifier.testTag("composer_model_item_${model.fileName}")
-                                    )
-                                }
-                                if (installedModels.isNotEmpty()) {
-                                    HorizontalDivider()
-                                }
-                                DropdownMenuItem(
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Outlined.FolderOpen,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    },
-                                    text = {
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = model.fileName,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = if (isCurrent) {
+                                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                },
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (roleBadge != null) {
+                                                Surface(
+                                                    color = if (roleBadge == ModelRoleBadge.FAST) {
+                                                        MaterialTheme.colorScheme.secondaryContainer
+                                                    } else {
+                                                        MaterialTheme.colorScheme.primaryContainer
+                                                    },
+                                                    shape = RoundedCornerShape(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = roleBadge.label,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = if (roleBadge == ModelRoleBadge.FAST) {
+                                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                                        } else {
+                                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                                        },
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
                                         Text(
-                                            text = stringResource(R.string.composer_add_model),
-                                            style = MaterialTheme.typography.bodyMedium
+                                            text = formatCompactModelSize(model.sizeBytes),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (isCurrent) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            }
                                         )
-                                    },
-                                    onClick = {
-                                        modelMenuExpanded = false
-                                        onPickModelFile()
-                                    },
-                                    modifier = Modifier.testTag("composer_add_model_item")
-                                )
+                                    }
+                                }
                             }
                         }
 
@@ -1541,6 +1547,7 @@ private fun ChatComposer(
                                             MaterialTheme.colorScheme.onSurface
                                         },
                                         maxLines = 1,
+                                        softWrap = false,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Icon(
@@ -1555,78 +1562,71 @@ private fun ChatComposer(
                                     )
                                 }
 
-                                DropdownMenu(
+                                StyledAnchoredPopup(
                                     expanded = thinkingMenuExpanded,
-                                    onDismissRequest = { thinkingMenuExpanded = false }
+                                    onDismissRequest = { thinkingMenuExpanded = false },
+                                    placement = PopupAnchorPlacement.ABOVE,
+                                    minWidth = 216.dp,
+                                    maxWidth = 280.dp,
+                                    popupTestTag = "composer_thinking_popup"
                                 ) {
-                                    DropdownMenuItem(
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = if (!thinkingEnabled) Icons.Rounded.Check else Icons.Rounded.Psychology,
-                                                contentDescription = null,
-                                                tint = if (!thinkingEnabled) {
-                                                    MaterialTheme.colorScheme.primary
+                                    val modeOptions = listOf(
+                                        Triple(
+                                            false,
+                                            stringResource(R.string.thinking_mode_simple_label),
+                                            stringResource(R.string.thinking_mode_simple_desc)
+                                        ) to "thinking_mode_simple",
+                                        Triple(
+                                            true,
+                                            stringResource(R.string.thinking_mode_label),
+                                            stringResource(R.string.thinking_mode_thinking_desc)
+                                        ) to "thinking_mode_thinking"
+                                    )
+                                    modeOptions.forEach { (option, tag) ->
+                                        val (optionThinking, title, desc) = option
+                                        val isCurrent = thinkingEnabled == optionThinking
+                                        StyledPopupMenuItem(
+                                            selected = isCurrent,
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = if (isCurrent) Icons.Rounded.Check else Icons.Rounded.Psychology,
+                                                    contentDescription = null,
+                                                    tint = if (isCurrent) {
+                                                        MaterialTheme.colorScheme.primary
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    },
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            },
+                                            onClick = {
+                                                thinkingMenuExpanded = false
+                                                if (thinkingEnabled != optionThinking) {
+                                                    onToggleThinking(optionThinking)
+                                                }
+                                            },
+                                            modifier = Modifier.testTag(tag)
+                                        ) {
+                                            Text(
+                                                text = title,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = if (isCurrent) {
+                                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                }
+                                            )
+                                            Text(
+                                                text = desc,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (isCurrent) {
+                                                    MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                                                 } else {
                                                     MaterialTheme.colorScheme.onSurfaceVariant
-                                                },
-                                                modifier = Modifier.size(18.dp)
+                                                }
                                             )
-                                        },
-                                        text = {
-                                            Column {
-                                                Text(
-                                                    text = stringResource(R.string.thinking_mode_simple_label),
-                                                    style = MaterialTheme.typography.bodyMedium
-                                                )
-                                                Text(
-                                                    text = stringResource(R.string.thinking_mode_simple_desc),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                        },
-                                        onClick = {
-                                            thinkingMenuExpanded = false
-                                            if (thinkingEnabled) {
-                                                onToggleThinking(false)
-                                            }
-                                        },
-                                        modifier = Modifier.testTag("thinking_mode_simple")
-                                    )
-                                    DropdownMenuItem(
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = if (thinkingEnabled) Icons.Rounded.Check else Icons.Rounded.Psychology,
-                                                contentDescription = null,
-                                                tint = if (thinkingEnabled) {
-                                                    MaterialTheme.colorScheme.primary
-                                                } else {
-                                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                                },
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        },
-                                        text = {
-                                            Column {
-                                                Text(
-                                                    text = stringResource(R.string.thinking_mode_label),
-                                                    style = MaterialTheme.typography.bodyMedium
-                                                )
-                                                Text(
-                                                    text = stringResource(R.string.thinking_mode_thinking_desc),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                        },
-                                        onClick = {
-                                            thinkingMenuExpanded = false
-                                            if (!thinkingEnabled) {
-                                                onToggleThinking(true)
-                                            }
-                                        },
-                                        modifier = Modifier.testTag("thinking_mode_thinking")
-                                    )
+                                        }
+                                    }
                                 }
                             }
                         }

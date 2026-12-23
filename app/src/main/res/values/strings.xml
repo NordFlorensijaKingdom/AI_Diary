@@ -7,12 +7,12 @@
     <string name="subtitle_generating">Генерация ответа…</string>
     <string name="subtitle_updating_diary">Обновление дневника…</string>
 
-    <string name="action_select_model">Добавить модель (.litertlm)</string>
+    <string name="action_select_model">Добавить модель</string>
     <string name="action_grant_storage">Выдать доступ к файлам</string>
     <string name="action_connect_model">Подключить модель</string>
-    <string name="action_change_model">Добавить ещё модель (.litertlm)</string>
+    <string name="action_change_model">Добавить ещё модель</string>
     <string name="action_open_diary">Дневник чата</string>
-    <string name="action_update_diary_now">Обновить дневник сейчас</string>
+    <string name="action_update_diary_now">Обновить дневник</string>
     <string name="action_send">Отправить</string>
     <string name="action_save">Сохранить</string>
     <string name="action_cancel">Отмена</string>
@@ -111,9 +111,9 @@
     <string name="diary_enabled_toast">Ведение дневника включено</string>
     <string name="settings_auto_update_range_hint">Шаг изменения — 2 сообщения (от 2 до 100)</string>
 
-    <string name="diary_tab_files">Файлы и кластеры</string>
+    <string name="diary_tab_files">Файлы</string>
     <string name="diary_tab_settings">Настройки</string>
-    <string name="diary_action_verify">Проверить связи/индекс</string>
+    <string name="diary_action_verify">Проверить связи и индекс</string>
     <string name="diary_action_export">Экспорт</string>
     <string name="diary_action_clear">Очистить</string>
     <string name="diary_action_save_txt">Сохранить .txt</string>
@@ -142,8 +142,10 @@
     <string name="settings_backend_active_fallback">Активно: %1$s (fallback)</string>
     <string name="settings_max_tokens_title">Контекст сессии (maxNumTokens)</string>
     <string name="settings_max_tokens_subtitle">По умолчанию 4096. Увеличение до 6144 или 8192 даёт больше места для thinking и длинного контекста.</string>
-    <string name="settings_max_tokens_warning">Экспериментально: значения выше 4096 заметно повышают расход памяти GPU и могут увеличивать TTFT.</string>
+    <string name="settings_max_tokens_warning">Значения выше 4096 повышают расход памяти GPU и могут увеличивать TTFT. При ошибке инициализации произойдёт автоматический откат на 4096.</string>
     <string name="settings_max_tokens_reloading">Перезагрузка модели (maxNumTokens=%1$d)…</string>
+    <string name="settings_stream_render_title">Отрисовка ответа</string>
+    <string name="settings_stream_render_subtitle">Как часто обновлять экран во время генерации. Применяется сразу без перезагрузки модели.</string>
     <string name="settings_developer_title">Для разработчика</string>
     <string name="settings_developer_subtitle">Показывает кнопку «Диагностика» в боковом меню с логами движка и метриками инференса.</string>
     <string name="settings_compact_metrics_title">Компактная плашка метрик в чате</string>
@@ -152,8 +154,8 @@
     <string name="diagnostics_title">Диагностика</string>
     <string name="diagnostics_last_run_title">Последний запуск</string>
     <string name="diagnostics_no_runs">Пока нет данных о запусках модели.</string>
-    <string name="diagnostics_filter_errors">Только ошибки</string>
-    <string name="diagnostics_copy_all">Копировать всё</string>
+    <string name="diagnostics_filter_errors">Ошибки</string>
+    <string name="diagnostics_copy_all">Копировать</string>
     <string name="diagnostics_clear">Очистить</string>
     <string name="diagnostics_logs_empty">Логи пусты.</string>
     <string name="diagnostics_copied_toast">Логи и метрики скопированы</string>

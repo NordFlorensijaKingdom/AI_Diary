@@ -19,7 +19,10 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
 
@@ -58,6 +61,8 @@ class ChatViewModel(
     private var activeGenerationId = 0L
     @Volatile
     private var isModelSwitching = false
+    private val diaryCounterMutex = Mutex()
+    private val chatWriteMutex = Mutex()
     @Volatile
     private var lastStopRequestMs = -1L
     private val updatingChatIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
@@ -66,6 +71,10 @@ class ChatViewModel(
     private val _uiState = MutableStateFlow(
         ChatUiState(
             themeMode = ThemeMode.fromId(prefs.getString(KEY_THEME_MODE, ThemeMode.SYSTEM.id)),
+            customThemeOverrides = com.example.ui.theme.CustomThemeOverrides.deserialize(
+                prefs.getString(KEY_CUSTOM_THEME_OVERRIDES, null)
+            ),
+            streamRenderMode = llmManager.getStreamRenderMode(),
             backendPreference = llmManager.getBackendPreference(),
             maxNumTokensPreference = llmManager.getMaxNumTokensPreference(),
             requestedMaxNumTokens = llmManager.getMaxNumTokensPreference(),
@@ -174,6 +183,27 @@ class ChatViewModel(
         _uiState.update { it.copy(themeMode = mode) }
     }
 
+    fun setStreamRenderMode(mode: StreamRenderMode) {
+        llmManager.setStreamRenderMode(mode)
+        _uiState.update { it.copy(streamRenderMode = mode) }
+    }
+
+    fun setCustomThemeColor(
+        isDark: Boolean,
+        slot: com.example.ui.theme.ThemeColorSlot,
+        argb: Int?
+    ) {
+        val updated = _uiState.value.customThemeOverrides.withColor(isDark, slot, argb)
+        prefs.edit().putString(KEY_CUSTOM_THEME_OVERRIDES, updated.serialize()).apply()
+        _uiState.update { it.copy(customThemeOverrides = updated) }
+    }
+
+    fun resetCustomThemeColors(isDark: Boolean) {
+        val updated = _uiState.value.customThemeOverrides.resetTheme(isDark)
+        prefs.edit().putString(KEY_CUSTOM_THEME_OVERRIDES, updated.serialize()).apply()
+        _uiState.update { it.copy(customThemeOverrides = updated) }
+    }
+
     fun setAutoUpdateThreshold(count: Int) {
         val normalized = normalizeThreshold(count)
         prefs.edit().putInt(KEY_AUTO_UPDATE_THRESHOLD, normalized).apply()
@@ -241,7 +271,7 @@ class ChatViewModel(
 
     fun setThinkingEnabled(enabled: Boolean) {
         val currentState = _uiState.value
-        if (!currentState.isGemma4ModelActive || isModelSwitching) {
+        if (!currentState.isGemma4ModelActive) {
             return
         }
         if (currentState.thinkingEnabled == enabled) {
@@ -250,11 +280,11 @@ class ChatViewModel(
         prefs.edit().putBoolean(KEY_THINKING_ENABLED, enabled).apply()
         _uiState.update { it.copy(thinkingEnabled = enabled) }
 
-        // Дебаунс только для осознанного переключения тумблера пользователем на готовой модели
+        // Дебаунс для переключения режима; LocalLlmManager сам отложит нативный reset если движок занят
         thinkingDebounceJob?.cancel()
         thinkingDebounceJob = viewModelScope.launch {
             delay(THINKING_DEBOUNCE_MS)
-            if (!isModelSwitching && llmManager.isReady() && _uiState.value.isGemma4ModelActive) {
+            if (llmManager.isReady() && _uiState.value.isGemma4ModelActive) {
                 llmManager.setThinkingEnabled(enabled)
             }
         }
@@ -668,6 +698,9 @@ class ChatViewModel(
                     }
                 }
             )
+            } catch (c: CancellationException) {
+                isModelSwitching = false
+                throw c
             } catch (e: Exception) {
                 isModelSwitching = false
                 _uiState.update {
@@ -730,45 +763,62 @@ class ChatViewModel(
                         )
                     )
                 }
-                val copyResult = llmManager.copyFileToAppStorage(File(cleanPath)) { copied, total ->
-                    val pct = if (total > 0L) ((copied * 100L) / total).toInt().coerceIn(0, 100) else null
-                    _uiState.update { state ->
-                        val current = state.modelState
-                        if (current is ModelState.Loading && current.fileName == displayName) {
-                            state.copy(modelState = current.copy(progressPercent = pct))
-                        } else state
+                try {
+                    val copyResult = llmManager.copyFileToAppStorage(File(cleanPath)) { copied, total ->
+                        val pct = if (total > 0L) ((copied * 100L) / total).toInt().coerceIn(0, 100) else null
+                        _uiState.update { state ->
+                            val current = state.modelState
+                            if (current is ModelState.Loading && current.fileName == displayName) {
+                                state.copy(modelState = current.copy(progressPercent = pct))
+                            } else state
+                        }
+                    }
+                    copyResult.fold(
+                        onSuccess = { copiedInfo ->
+                            val installed = withContext(Dispatchers.IO) { llmManager.listInstalledModels() }
+                            _uiState.update {
+                                it.copy(
+                                    installedModels = installed,
+                                    modelRoleBadges = computeRoleBadges(installed),
+                                    modelState = ModelState.Loading(
+                                        fileName = copiedInfo.displayName,
+                                        statusMessage = appContext.getString(R.string.subtitle_loading_model),
+                                        progressPercent = null
+                                    )
+                                )
+                            }
+                            initializeLoadedModel(copiedInfo.path, copiedInfo.displayName)
+                        },
+                        onFailure = { err ->
+                            isModelSwitching = false
+                            _uiState.update {
+                                it.copy(
+                                    modelState = ModelState.Error(
+                                        message = err.localizedMessage ?: "Ошибка копирования модели",
+                                        lastFileName = displayName
+                                    ),
+                                    userNotice = "Не удалось скопировать $displayName",
+                                    isErrorNotice = true
+                                )
+                            }
+                        }
+                    )
+                } catch (c: CancellationException) {
+                    isModelSwitching = false
+                    throw c
+                } catch (e: Exception) {
+                    isModelSwitching = false
+                    _uiState.update {
+                        it.copy(
+                            modelState = ModelState.Error(
+                                message = e.localizedMessage ?: "Ошибка копирования модели",
+                                lastFileName = displayName
+                            ),
+                            userNotice = "Не удалось скопировать $displayName",
+                            isErrorNotice = true
+                        )
                     }
                 }
-                copyResult.fold(
-                    onSuccess = { copiedInfo ->
-                        val installed = withContext(Dispatchers.IO) { llmManager.listInstalledModels() }
-                        _uiState.update {
-                            it.copy(
-                                installedModels = installed,
-                                modelRoleBadges = computeRoleBadges(installed),
-                                modelState = ModelState.Loading(
-                                    fileName = copiedInfo.displayName,
-                                    statusMessage = appContext.getString(R.string.subtitle_loading_model),
-                                    progressPercent = null
-                                )
-                            )
-                        }
-                        initializeLoadedModel(copiedInfo.path, copiedInfo.displayName)
-                    },
-                    onFailure = { err ->
-                        isModelSwitching = false
-                        _uiState.update {
-                            it.copy(
-                                modelState = ModelState.Error(
-                                    message = err.localizedMessage ?: "Ошибка копирования модели",
-                                    lastFileName = displayName
-                                ),
-                                userNotice = "Не удалось скопировать $displayName",
-                                isErrorNotice = true
-                            )
-                        }
-                    }
-                )
             }
         }
     }
@@ -859,6 +909,10 @@ class ChatViewModel(
                     it.copy(
                         installedModels = installed,
                         modelRoleBadges = roleBadges,
+                        activeBackendName = "",
+                        activeBackendIsFallback = false,
+                        activeMaxNumTokens = llmManager.getMaxNumTokensPreference(),
+                        contextFallbackReason = null,
                         modelState = ModelState.Error(
                             message = error.localizedMessage ?: "Ошибка загрузки модели",
                             lastFileName = displayName
@@ -872,6 +926,10 @@ class ChatViewModel(
     }
 
     fun deleteInstalledModel(modelPath: String) {
+        if (isModelSwitching || llmManager.isEngineBusy()) {
+            showNotice("Дождитесь завершения текущей операции перед удалением модели.", isError = false)
+            return
+        }
         viewModelScope.launch {
             val targetAbs = runCatching { File(modelPath).absolutePath }.getOrDefault(modelPath)
             val isDeletingLoaded = llmManager.getLoadedModelPath() == targetAbs
@@ -889,11 +947,16 @@ class ChatViewModel(
             val roleBadges = computeRoleBadges(installed)
             result.fold(
                 onSuccess = { del ->
+                    val unloaded = del.wasLoaded || isDeletingLoaded
                     _uiState.update { state ->
                         state.copy(
                             installedModels = installed,
                             modelRoleBadges = roleBadges,
-                            modelState = if (del.wasLoaded || isDeletingLoaded) ModelState.NotSelected else state.modelState,
+                            activeBackendName = if (unloaded) "" else state.activeBackendName,
+                            activeBackendIsFallback = if (unloaded) false else state.activeBackendIsFallback,
+                            activeMaxNumTokens = if (unloaded) llmManager.getMaxNumTokensPreference() else state.activeMaxNumTokens,
+                            contextFallbackReason = if (unloaded) null else state.contextFallbackReason,
+                            modelState = if (unloaded) ModelState.NotSelected else state.modelState,
                             userNotice = if (del.deleted) {
                                 appContext.getString(R.string.model_deleted_notice)
                             } else {
@@ -1000,8 +1063,10 @@ class ChatViewModel(
         }
         lastStopRequestMs = now
         activeGenerationId = 0L
-        llmManager.cancelGeneration()
-        generationJob?.cancel()
+        val bufferedSnap = llmManager.getActiveStreamSnapshot()
+        val jobToJoin = generationJob
+        jobToJoin?.cancel()
+        generationJob = null
         val rawPartial = current.streamingResponseText
         val partialThinking = current.streamingThinkingText.trim()
         val targetChatId = current.activeChatId
@@ -1016,33 +1081,62 @@ class ChatViewModel(
                 isErrorNotice = false
             )
         }
-        if (rawPartial.isNotBlank() && targetChatId.isNotBlank()) {
-            viewModelScope.launch {
-                val partial = withContext(Dispatchers.Default) {
-                    ResponseSanitizer
-                        .sanitizeAssistantOutput(rawPartial, isStreaming = false)
-                        .trim()
+        val hasBufferedText = bufferedSnap != null && bufferedSnap.rawLength > 0
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                llmManager.cancelGeneration()
+            }
+            withTimeoutOrNull(1_500L) { jobToJoin?.join() }
+            if ((hasBufferedText || rawPartial.isNotBlank()) && targetChatId.isNotBlank()) {
+                val (partial, savedThinking) = withContext(Dispatchers.Default) {
+                    if (bufferedSnap != null && bufferedSnap.rawLength > 0) {
+                        val parsed = ResponseSanitizer.splitThinkingAndAnswer(
+                            rawText = bufferedSnap.rawText,
+                            isStreaming = false
+                        )
+                        val ch = bufferedSnap.channelThought.trim()
+                        val inl = parsed.thinkingText.trim()
+                        val combined = when {
+                            ch.isNotEmpty() && inl.isNotEmpty() && ch != inl -> "$ch\n\n$inl"
+                            ch.isNotEmpty() -> ch
+                            else -> inl
+                        }
+                        val ans = parsed.answerText.trim()
+                        if (ans.isNotEmpty() || combined.isNotEmpty()) {
+                            ans to combined
+                        } else {
+                            ResponseSanitizer
+                                .sanitizeAssistantOutput(rawPartial, isStreaming = false)
+                                .trim() to partialThinking
+                        }
+                    } else {
+                        ResponseSanitizer
+                            .sanitizeAssistantOutput(rawPartial, isStreaming = false)
+                            .trim() to partialThinking
+                    }
                 }
                 if (partial.isNotEmpty()) {
                     val assistantMsg = ChatMessage(
                         sender = Sender.ASSISTANT,
                         text = partial,
-                        thinkingText = partialThinking
+                        thinkingText = savedThinking
                     )
-                    val updated = historySnapshot + assistantMsg
-                    chatStore.writeMessages(targetChatId, updated)
-                    val refreshedIndex = chatStore.refreshSessionMeta(targetChatId)
-                    _uiState.update { st ->
-                        if (st.activeChatId == targetChatId) {
-                            st.copy(chats = refreshedIndex.chats, messages = updated)
-                        } else {
-                            st.copy(chats = refreshedIndex.chats)
+                    chatWriteMutex.withLock {
+                        val latestOnDisk = withContext(Dispatchers.IO) { chatStore.readMessages(targetChatId) }
+                        val base = if (latestOnDisk.size >= historySnapshot.size) latestOnDisk else historySnapshot
+                        val updated = base + assistantMsg
+                        chatStore.writeMessages(targetChatId, updated)
+                        val refreshedIndex = chatStore.refreshSessionMeta(targetChatId)
+                        _uiState.update { st ->
+                            if (st.activeChatId == targetChatId) {
+                                st.copy(chats = refreshedIndex.chats, messages = updated)
+                            } else {
+                                st.copy(chats = refreshedIndex.chats)
+                            }
                         }
                     }
                 }
-                drainPendingConsolidations()
             }
-        } else {
             drainPendingConsolidations()
         }
     }
@@ -1167,7 +1261,7 @@ class ChatViewModel(
                         }
                     },
                     onPartialText = { sanitizedPartial ->
-                        // Уже очищено и батчировано раз в 100 мс на Dispatchers.Default в LocalLlmManager
+                        // Уже очищено и батчировано раз в 2000 мс на Dispatchers.Default в LocalLlmManager
                         _uiState.update { state ->
                             if (activeGenerationId == myGenerationId && state.activeChatId == targetChatId && state.isGenerating) {
                                 state.copy(streamingResponseText = sanitizedPartial)
@@ -1256,26 +1350,32 @@ class ChatViewModel(
                             thinkingText = generation.thinkingText
                         )
                         val updatedMessages = withUserMsg + assistantMsg
-                        chatStore.writeMessages(targetChatId, updatedMessages)
-                        val refreshedIndex = chatStore.refreshSessionMeta(targetChatId)
+                        val refreshedIndex = chatWriteMutex.withLock {
+                            chatStore.writeMessages(targetChatId, updatedMessages)
+                            chatStore.refreshSessionMeta(targetChatId)
+                        }
                         val updatedBadges = computeRoleBadges(_uiState.value.installedModels)
 
                         var shouldAutoUpdate = false
                         var nextPersistedCount = 0
-                        _uiState.update { state ->
-                            val isStillActive = state.activeChatId == targetChatId
-                            val isDiaryActiveNow = state.chats.firstOrNull { it.id == targetChatId }?.diaryEnabled ?: diaryEnabled
-                            val baseCount = if (isStillActive) state.messagesSinceDiaryUpdate else loadMessagesSinceUpdate(targetChatId)
+                        diaryCounterMutex.withLock {
+                            val currentSnap = _uiState.value
+                            val isDiaryActiveNow = currentSnap.chats.firstOrNull { it.id == targetChatId }?.diaryEnabled ?: diaryEnabled
+                            val baseCount = loadMessagesSinceUpdate(targetChatId)
                             val updatedCount = if (isDiaryActiveNow && !generation.wasCancelled) {
                                 baseCount + 2
                             } else {
                                 baseCount
                             }
-                            if (isDiaryActiveNow && !generation.wasCancelled && updatedCount >= state.autoUpdateThreshold) {
+                            if (isDiaryActiveNow && !generation.wasCancelled && updatedCount >= currentSnap.autoUpdateThreshold) {
                                 shouldAutoUpdate = true
                             }
                             // НЕ сбрасываем счётчик в 0 до успешного коммита консолидации (защита от потери данных!)
                             nextPersistedCount = updatedCount
+                            saveMessagesSinceUpdate(targetChatId, nextPersistedCount)
+                        }
+                        _uiState.update { state ->
+                            val isStillActive = state.activeChatId == targetChatId
                             state.copy(
                                 chats = refreshedIndex.chats,
                                 modelRoleBadges = updatedBadges,
@@ -1298,7 +1398,6 @@ class ChatViewModel(
                                 isErrorNotice = if (generation.wasCancelled) false else state.isErrorNotice
                             )
                         }
-                        saveMessagesSinceUpdate(targetChatId, nextPersistedCount)
 
                         // Этап 3: безопасная очередь консолидации строго ПОСЛЕ завершения ответа/стриминга пользователю
                         if (shouldAutoUpdate) {
@@ -1418,16 +1517,20 @@ class ChatViewModel(
                         }
                     },
                     onSuccess = { chatId, updatedDiary, processedDelta, auto ->
-                        val prevCount = loadMessagesSinceUpdate(chatId)
-                        val remainingCount = (prevCount - processedDelta).coerceAtLeast(0)
-                        saveMessagesSinceUpdate(chatId, remainingCount)
-                        val stillNeedsRun = remainingCount >= _uiState.value.autoUpdateThreshold
-                        if (!stillNeedsRun) {
-                            clearChatPendingConsolidation(chatId)
-                        } else {
-                            markChatPendingConsolidation(chatId)
-                        }
                         viewModelScope.launch {
+                            val remainingCount: Int
+                            val stillNeedsRun: Boolean
+                            diaryCounterMutex.withLock {
+                                val prevCount = loadMessagesSinceUpdate(chatId)
+                                remainingCount = (prevCount - processedDelta).coerceAtLeast(0)
+                                saveMessagesSinceUpdate(chatId, remainingCount)
+                                stillNeedsRun = remainingCount >= _uiState.value.autoUpdateThreshold
+                                if (!stillNeedsRun) {
+                                    clearChatPendingConsolidation(chatId)
+                                } else {
+                                    markChatPendingConsolidation(chatId)
+                                }
+                            }
                             val refreshedIndex = chatStore.refreshSessionMeta(chatId)
                             updatingChatIds.remove(chatId)
                             _uiState.update { current ->
@@ -1530,11 +1633,12 @@ class ChatViewModel(
     fun selectDiaryFile(relativePath: String) {
         val state = _uiState.value
         val targetChatId = state.activeChatId
+        val expectedReadType = state.activeReadType
         if (targetChatId.isBlank()) return
         viewModelScope.launch {
-            val content = diaryStorage.readDiaryFile(targetChatId, state.activeReadType, relativePath)
+            val content = diaryStorage.readDiaryFile(targetChatId, expectedReadType, relativePath)
             _uiState.update { current ->
-                if (current.activeChatId == targetChatId) {
+                if (current.activeChatId == targetChatId && current.activeReadType == expectedReadType) {
                     current.copy(
                         diaryState = current.diaryState.copy(
                             selectedFilePath = relativePath,
@@ -1687,16 +1791,40 @@ class ChatViewModel(
     fun clearChat() {
         val targetChatId = _uiState.value.activeChatId
         if (targetChatId.isBlank()) return
+        val wasGeneratingActive = _uiState.value.isGenerating
+        if (wasGeneratingActive) {
+            activeGenerationId = 0L
+        }
+        val jobToCancel = if (wasGeneratingActive) generationJob.also { generationJob = null } else null
+        jobToCancel?.cancel()
+        diaryWorker.cancelPendingForChat(targetChatId)
+        clearChatPendingConsolidation(targetChatId)
         viewModelScope.launch {
-            chatStore.writeMessages(targetChatId, emptyList())
-            saveMessagesSinceUpdate(targetChatId, 0)
-            val refreshedIndex = chatStore.refreshSessionMeta(targetChatId)
+            if (wasGeneratingActive) {
+                withContext(Dispatchers.IO) { llmManager.cancelGeneration() }
+                withTimeoutOrNull(1_500L) { jobToCancel?.join() }
+            }
+            val refreshedIndex = chatWriteMutex.withLock {
+                chatStore.writeMessages(targetChatId, emptyList())
+                chatStore.refreshSessionMeta(targetChatId)
+            }
+            diaryCounterMutex.withLock {
+                saveMessagesSinceUpdate(targetChatId, 0)
+            }
             _uiState.update {
-                it.copy(
-                    chats = refreshedIndex.chats,
-                    messages = emptyList(),
-                    messagesSinceDiaryUpdate = 0
-                )
+                if (it.activeChatId == targetChatId) {
+                    it.copy(
+                        chats = refreshedIndex.chats,
+                        messages = emptyList(),
+                        messagesSinceDiaryUpdate = 0,
+                        isGenerating = false,
+                        streamingResponseText = "",
+                        streamingThinkingText = "",
+                        documentProcessingProgress = null
+                    )
+                } else {
+                    it.copy(chats = refreshedIndex.chats)
+                }
             }
         }
     }
@@ -1718,6 +1846,7 @@ class ChatViewModel(
     companion object {
         private const val PREFS_NAME = "ai_diary_ui_prefs"
         private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_CUSTOM_THEME_OVERRIDES = "custom_theme_overrides"
         private const val KEY_AUTO_UPDATE_THRESHOLD = "auto_update_threshold"
         private const val KEY_THINKING_ENABLED = "thinking_enabled"
         private const val KEY_DEVELOPER_MODE = "developer_mode_enabled"

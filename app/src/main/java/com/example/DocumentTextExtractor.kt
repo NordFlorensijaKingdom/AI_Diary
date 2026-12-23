@@ -957,9 +957,11 @@ object DocumentTextExtractor {
             if (ch in 'A'..'Z') {
                 hasLetter = true
                 col = col * 26 + (ch - 'A' + 1)
+                if (col > 16_384) return null
             } else if (ch in 'a'..'z') {
                 hasLetter = true
                 col = col * 26 + (ch - 'a' + 1)
+                if (col > 16_384) return null
             } else break
         }
         return if (hasLetter) col - 1 else null
@@ -1439,12 +1441,15 @@ object DocumentTextExtractor {
         recLen: Int
     ): Pair<List<ByteArray>, Int> {
         val chunks = mutableListOf(data.copyOfRange(payloadStart, payloadStart + recLen))
+        var totalBytes = recLen.toLong()
         var scan = payloadStart + recLen
-        while (scan + 4 <= data.size) {
+        while (scan + 4 <= data.size && totalBytes < MAX_OLE2_STREAM_BYTES.toLong()) {
             val nextId = (data[scan].toInt() and 0xFF) or ((data[scan + 1].toInt() and 0xFF) shl 8)
             val nextLen = (data[scan + 2].toInt() and 0xFF) or ((data[scan + 3].toInt() and 0xFF) shl 8)
             if (nextId != 0x003C || scan.toLong() + 4L + nextLen.toLong() > data.size.toLong()) break
+            if (totalBytes + nextLen.toLong() > MAX_OLE2_STREAM_BYTES.toLong()) break
             chunks.add(data.copyOfRange(scan + 4, scan + 4 + nextLen))
+            totalBytes += nextLen.toLong()
             scan += 4 + nextLen
         }
         return chunks to scan
@@ -1629,14 +1634,15 @@ object DocumentTextExtractor {
         var difatSec = firstDifatSector
         var difatGuard = 0
         val visitedDifat = HashSet<Int>()
-        while (difatSec >= 0 && difatGuard++ < numDifat + 4 && visitedDifat.add(difatSec)) {
+        val maxFatSectors = 2_048
+        while (difatSec >= 0 && difatGuard++ < numDifat + 4 && visitedDifat.add(difatSec) && fatSectors.size < maxFatSectors) {
             val offL = (difatSec.toLong() + 1L) * sectorSizeL
             if (offL < 0L || offL + sectorSizeL > fileSizeL) break
             val buf = ByteBuffer.wrap(bytes, offL.toInt(), sectorSize).slice().order(ByteOrder.LITTLE_ENDIAN)
             val entriesPerSec = (sectorSize / 4) - 1
             for (i in 0 until entriesPerSec) {
                 val sec = buf.getInt(i * 4)
-                if (sec >= 0) fatSectors.add(sec)
+                if (sec >= 0 && fatSectors.size < maxFatSectors) fatSectors.add(sec)
             }
             difatSec = buf.getInt(entriesPerSec * 4)
         }
@@ -1903,7 +1909,9 @@ object DocumentTextExtractor {
                                         val code = numStr.toIntOrNull()
                                         if (code != null) {
                                             val unicode = if (code < 0) code + 65536 else code
-                                            out.append(unicode.toChar())
+                                            if (unicode in 0..0xFFFF) {
+                                                out.append(unicode.toChar())
+                                            }
                                             // Пропускаем стандартный fallback-символ после \uN
                                             if (k < raw.length && raw[k] != '\\' && raw[k] != '{' && raw[k] != '}') {
                                                 k++

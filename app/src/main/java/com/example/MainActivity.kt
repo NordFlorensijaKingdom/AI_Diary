@@ -36,10 +36,12 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
 
     private val chatViewModel: ChatViewModel by viewModels()
+    private var lastStoragePermissionState: Boolean? = null
 
     private val legacyStoragePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
+        lastStoragePermissionState = chatViewModel.hasStoragePermission()
         chatViewModel.onStoragePermissionChanged()
     }
 
@@ -67,7 +69,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            MyApplicationTheme(darkTheme = isDarkTheme) {
+            MyApplicationTheme(
+                darkTheme = isDarkTheme,
+                customThemeOverrides = uiState.customThemeOverrides
+            ) {
                 val snackbarHostState = remember { SnackbarHostState() }
                 val uiScope = rememberCoroutineScope()
                 var showSettings by rememberSaveable { mutableStateOf(false) }
@@ -139,6 +144,9 @@ class MainActivity : ComponentActivity() {
                         uiState = uiState,
                         onBack = { showSettings = false },
                         onChangeTheme = chatViewModel::setThemeMode,
+                        onSetCustomThemeColor = chatViewModel::setCustomThemeColor,
+                        onResetCustomThemeColors = chatViewModel::resetCustomThemeColors,
+                        onChangeStreamRenderMode = chatViewModel::setStreamRenderMode,
                         onPinChat = chatViewModel::setPinnedChat,
                         onPickModel = {
                             launchSafely { openModelLauncher.launch(arrayOf("*/*")) }
@@ -183,9 +191,6 @@ class MainActivity : ComponentActivity() {
                         onToggleThinking = chatViewModel::setThinkingEnabled,
                         onSelectInstalledModel = { path ->
                             chatViewModel.loadModelByPath(path)
-                        },
-                        onPickModelFile = {
-                            launchSafely { openModelLauncher.launch(arrayOf("*/*")) }
                         },
                         onOpenDiary = {
                             chatViewModel.refreshDiaryFromDisk()
@@ -233,14 +238,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        chatViewModel.onStoragePermissionChanged()
+        val granted = chatViewModel.hasStoragePermission()
+        if (lastStoragePermissionState != granted) {
+            lastStoragePermissionState = granted
+            chatViewModel.onStoragePermissionChanged()
+        }
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         @Suppress("DEPRECATION")
         val isSeverePressure = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+            // На API 34+ TRIM_MEMORY_BACKGROUND (40) приходит при обычном сворачивании приложения — не выгружаем модель без реального дефицита ОЗУ
+            level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
         } else {
             level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
                 level == ComponentCallbacks2.TRIM_MEMORY_COMPLETE

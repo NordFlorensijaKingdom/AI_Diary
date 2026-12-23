@@ -7,11 +7,17 @@
     <cloud-backup>
         <exclude domain="file" path="models" />
         <exclude domain="file" path="litertlm_cache" />
+        <exclude domain="file" path="chats" />
+        <exclude domain="file" path="chats_index.json" />
+        <exclude domain="file" path="chats_index.json.bak" />
         <exclude domain="sharedpref" path="pamyat_ai_prefs.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="models" />
         <exclude domain="file" path="litertlm_cache" />
+        <exclude domain="file" path="chats" />
+        <exclude domain="file" path="chats_index.json" />
+        <exclude domain="file" path="chats_index.json.bak" />
         <exclude domain="sharedpref" path="pamyat_ai_prefs.xml" />
     </device-transfer>
 </data-extraction-rules>

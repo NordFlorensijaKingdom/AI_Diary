@@ -33,6 +33,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.MessageDigest
 
 /**
  * Роли задач для маршрутизации локального инференса (позволяет в будущем
@@ -274,7 +275,16 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
     @Volatile private var pendingFreshLoad: Boolean = false
     @Volatile private var cancelRequested: Boolean = false
     @Volatile private var isClosed: Boolean = false
+    @Volatile private var pendingSessionReset: Boolean = false
+    @Volatile private var activeStreamBuffer: StreamingUiBuffer? = null
     private val cancelGuard = CancelProcessGuard()
+
+    /**
+     * Снимок текущего незавершённого буфера стриминга (используется при нажатии «Стоп»,
+     * чтобы не потерять последние символы внутри окна троттлинга 2000 мс).
+     */
+    fun getActiveStreamSnapshot(): RawStreamSnapshot? =
+        activeStreamBuffer?.snapshotFinal()?.takeIf { it.rawLength > 0 }
 
     fun getLoadedModelPath(): String? = loadedModelPath
 
@@ -283,6 +293,17 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
 
     fun setBackendPreference(preference: LlmBackendPreference) {
         prefs.edit().putString(KEY_BACKEND_PREFERENCE, preference.id).apply()
+    }
+
+    @Volatile
+    private var cachedStreamRenderMode: StreamRenderMode =
+        StreamRenderMode.fromId(prefs.getString(KEY_STREAM_RENDER_MODE, StreamRenderMode.BALANCED.id))
+
+    fun getStreamRenderMode(): StreamRenderMode = cachedStreamRenderMode
+
+    fun setStreamRenderMode(mode: StreamRenderMode) {
+        cachedStreamRenderMode = mode
+        prefs.edit().putString(KEY_STREAM_RENDER_MODE, mode.id).apply()
     }
 
     fun getMaxNumTokensPreference(): Int =
@@ -339,12 +360,28 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
             DIAG_TAG,
             "Режим Gemma 4 переключён: ${if (nextEffective) "thinking" else "simple"} — сброс активной Session"
         )
-        synchronized(nativeStateLock) {
-            val existing = activeConversation
-            activeConversation = null
-            activeSessionKey = null
-            activeSessionUsedTokens = 0
-            runCatching { existing?.close() }
+        if (engineMutex.tryLock()) {
+            val existing: Conversation?
+            try {
+                existing = synchronized(nativeStateLock) {
+                    pendingSessionReset = false
+                    val conv = activeConversation
+                    activeConversation = null
+                    activeSessionKey = null
+                    activeSessionUsedTokens = 0
+                    conv
+                }
+                runCatching { existing?.close() }
+            } finally {
+                engineMutex.unlock()
+            }
+        } else {
+            // Движок занят активным декодированием — откладываем нативный close до захвата engineMutex
+            synchronized(nativeStateLock) {
+                pendingSessionReset = true
+                activeSessionKey = null
+                activeSessionUsedTokens = 0
+            }
         }
     }
 
@@ -400,6 +437,17 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         return runCatching {
             File(path).canonicalPath.startsWith(modelsDir.canonicalPath + File.separator)
         }.getOrDefault(false)
+    }
+
+    private fun isUnderFilesDir(path: String): Boolean {
+        return runCatching {
+            File(path).canonicalPath.startsWith(context.filesDir.canonicalPath + File.separator)
+        }.getOrDefault(false)
+    }
+
+    private fun sha256Hex(value: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
     }
 
     fun listInstalledModels(): List<InstalledModelInfo> {
@@ -768,7 +816,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
     suspend fun loadModel(modelPath: String, forceReload: Boolean = false): Result<SavedModelInfo> = withContext(Dispatchers.IO) {
         engineMutex.withLock {
             try {
-                if (!isInAppStorage(modelPath) && !hasStoragePermission() && !modelPath.startsWith(context.filesDir.absolutePath)) {
+                if (!isInAppStorage(modelPath) && !hasStoragePermission() && !isUnderFilesDir(modelPath)) {
                     return@withLock Result.failure(
                         Exception("Требуется разрешение на доступ к файлам или скопируйте модель в папку приложения.")
                     )
@@ -815,7 +863,6 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 val hadPreviousEngine = engine != null || activeConversation != null
                 closeInternal()
                 if (hadPreviousEngine) {
-                    System.gc()
                     kotlinx.coroutines.delay(120L)
                 }
 
@@ -849,29 +896,15 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                             DIAG_TAG,
                             "Engine init: ${file.name} (backend=CPU, ${npuCheck.statusLine}, requestedMaxNumTokens=$requestedMaxNumTokens)"
                         )
-                        try {
-                            buildAndInitializeEngine(targetAbsPath, cacheDir, Backend.CPU(), requestedMaxNumTokens)
-                        } catch (cpuError: Throwable) {
-                            if (cpuError is CancellationException ||
-                                cpuError is LinkageError ||
-                                requestedMaxNumTokens <= TokenEstimator.MAX_CONTEXT_TOKENS
-                            ) {
-                                throw cpuError
-                            }
-                            val cpuErrMsg = formatInitError(cpuError)
-                            actualMaxNumTokens = TokenEstimator.MAX_CONTEXT_TOKENS
-                            contextFallbackReason =
-                                "CPU init failed при maxNumTokens=$requestedMaxNumTokens: $cpuErrMsg — откат на ${TokenEstimator.MAX_CONTEXT_TOKENS}"
-                            setMaxNumTokensPreference(TokenEstimator.MAX_CONTEXT_TOKENS)
-                            DiagnosticsLogStore.warn(
-                                DIAG_TAG,
-                                "CPU init failed for ${file.name} с requestedMaxNumTokens=$requestedMaxNumTokens — " +
-                                    "безопасный откат на actualMaxNumTokens=$actualMaxNumTokens · contextFallbackReason=$contextFallbackReason"
-                            )
-                            System.gc()
-                            delay(120L)
-                            buildAndInitializeEngine(targetAbsPath, cacheDir, Backend.CPU(), TokenEstimator.MAX_CONTEXT_TOKENS)
-                        }
+                        val (cpuEngine, effectiveTokens, fallbackReason) = initCpuWithFallback(
+                            modelPath = targetAbsPath,
+                            fileName = file.name,
+                            cacheDir = cacheDir,
+                            requestedMaxNumTokens = requestedMaxNumTokens
+                        )
+                        actualMaxNumTokens = effectiveTokens
+                        if (fallbackReason != null) contextFallbackReason = fallbackReason
+                        cpuEngine
                     }
                     heavyGpuBlock != null -> {
                         // Для тяжёлых моделей (например, gemma-4-12B-it) блокируем GPU до нативной инициализации
@@ -882,29 +915,15 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                             DIAG_TAG,
                             "Engine init: ${file.name} · $heavyGpuBlock · ${npuCheck.statusLine} · requestedMaxNumTokens=$requestedMaxNumTokens"
                         )
-                        try {
-                            buildAndInitializeEngine(targetAbsPath, cacheDir, Backend.CPU(), requestedMaxNumTokens)
-                        } catch (cpuError: Throwable) {
-                            if (cpuError is CancellationException ||
-                                cpuError is LinkageError ||
-                                requestedMaxNumTokens <= TokenEstimator.MAX_CONTEXT_TOKENS
-                            ) {
-                                throw cpuError
-                            }
-                            val cpuErrMsg = formatInitError(cpuError)
-                            actualMaxNumTokens = TokenEstimator.MAX_CONTEXT_TOKENS
-                            contextFallbackReason =
-                                "CPU init failed при maxNumTokens=$requestedMaxNumTokens: $cpuErrMsg — откат на ${TokenEstimator.MAX_CONTEXT_TOKENS}"
-                            setMaxNumTokensPreference(TokenEstimator.MAX_CONTEXT_TOKENS)
-                            DiagnosticsLogStore.warn(
-                                DIAG_TAG,
-                                "CPU init failed for ${file.name} с requestedMaxNumTokens=$requestedMaxNumTokens — " +
-                                    "безопасный откат на actualMaxNumTokens=$actualMaxNumTokens · contextFallbackReason=$contextFallbackReason"
-                            )
-                            System.gc()
-                            delay(120L)
-                            buildAndInitializeEngine(targetAbsPath, cacheDir, Backend.CPU(), TokenEstimator.MAX_CONTEXT_TOKENS)
-                        }
+                        val (cpuEngine, effectiveTokens, fallbackReason) = initCpuWithFallback(
+                            modelPath = targetAbsPath,
+                            fileName = file.name,
+                            cacheDir = cacheDir,
+                            requestedMaxNumTokens = requestedMaxNumTokens
+                        )
+                        actualMaxNumTokens = effectiveTokens
+                        if (fallbackReason != null) contextFallbackReason = fallbackReason
+                        cpuEngine
                     }
                     else -> {
                         // Без NPU-библиотек не тратим время на NPU-фолбэк: сразу запускаем выбранный GPU-режим
@@ -925,7 +944,6 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                                     "GPU init failed for ${file.name} при requestedMaxNumTokens=$requestedMaxNumTokens ($gpuErrMsg) — " +
                                         "безопасный откат на maxNumTokens=${TokenEstimator.MAX_CONTEXT_TOKENS} (GPU)"
                                 )
-                                System.gc()
                                 delay(120L)
                                 try {
                                     val gpu4096Engine = buildAndInitializeEngine(
@@ -961,7 +979,6 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                                         "GPU init failed for ${file.name} и на ${TokenEstimator.MAX_CONTEXT_TOKENS} — безопасный откат на CPU: " +
                                             "contextFallbackReason=$contextFallbackReason"
                                     )
-                                    System.gc()
                                     delay(120L)
                                     buildAndInitializeEngine(
                                         targetAbsPath,
@@ -976,7 +993,6 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                                     DIAG_TAG,
                                     "GPU init failed for ${file.name} — безопасный откат на CPU: $gpuFailureReason"
                                 )
-                                System.gc()
                                 delay(120L)
                                 fallbackUsed = true
                                 resolvedBackendName = BACKEND_CPU
@@ -1104,11 +1120,47 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         }
         try {
             DiagnosticsLogStore.info(DIAG_TAG, "Запрошена отмена генерации (cancelProcess, $source)")
-            synchronized(nativeStateLock) {
-                runCatching { conversation?.cancelProcess() }
-            }
+            runCatching { conversation?.cancelProcess() }
         } finally {
             cancelGuard.release()
+        }
+    }
+
+    private suspend fun initCpuWithFallback(
+        modelPath: String,
+        fileName: String,
+        cacheDir: File,
+        requestedMaxNumTokens: Int
+    ): Triple<Engine, Int, String?> {
+        return try {
+            Triple(
+                buildAndInitializeEngine(modelPath, cacheDir, Backend.CPU(), requestedMaxNumTokens),
+                requestedMaxNumTokens,
+                null
+            )
+        } catch (cpuError: Throwable) {
+            if (cpuError is CancellationException ||
+                cpuError is LinkageError ||
+                requestedMaxNumTokens <= TokenEstimator.MAX_CONTEXT_TOKENS
+            ) {
+                throw cpuError
+            }
+            val cpuErrMsg = formatInitError(cpuError)
+            val fallbackTokens = TokenEstimator.MAX_CONTEXT_TOKENS
+            val fallbackReason =
+                "CPU init failed при maxNumTokens=$requestedMaxNumTokens: $cpuErrMsg — откат на $fallbackTokens"
+            setMaxNumTokensPreference(fallbackTokens)
+            DiagnosticsLogStore.warn(
+                DIAG_TAG,
+                "CPU init failed for $fileName с requestedMaxNumTokens=$requestedMaxNumTokens — " +
+                    "безопасный откат на actualMaxNumTokens=$fallbackTokens · contextFallbackReason=$fallbackReason"
+            )
+            delay(120L)
+            Triple(
+                buildAndInitializeEngine(modelPath, cacheDir, Backend.CPU(), fallbackTokens),
+                fallbackTokens,
+                fallbackReason
+            )
         }
     }
 
@@ -1127,6 +1179,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         reuseSessionGroup: String? = null,
         allowThinking: Boolean = true,
         roleLabel: String = LlmTaskRole.CHAT_FINAL.name,
+        enableStreamingFlush: Boolean = true,
         onPartialThinking: suspend (String) -> Unit = {},
         onPartialText: suspend (String) -> Unit = {}
     ): LlmCallResult = withContext(Dispatchers.IO) {
@@ -1153,7 +1206,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
             }
             val estPromptTokens = promptBreakdown.estInputTokens
             val requestSessionKey = if (reuseSessionGroup != null) {
-                "${loadedModelPath.orEmpty()}|$reuseSessionGroup|${systemInstruction.hashCode()}|$temperature|$topK|$topP|$effectiveThinking"
+                "${loadedModelPath.orEmpty()}|$reuseSessionGroup|${sha256Hex(systemInstruction)}|$temperature|$topK|$topP|$effectiveThinking"
             } else {
                 null
             }
@@ -1167,10 +1220,12 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
             var conversation: Conversation? = null
             var reusedExisting = false
             var baseUsedTokens = 0
-
-            synchronized(nativeStateLock) {
+            val conversationToClose: Conversation? = synchronized(nativeStateLock) {
+                val resetRequested = pendingSessionReset
+                pendingSessionReset = false
                 val existing = activeConversation
-                val canReuse = !forceRecreateSession &&
+                val canReuse = !resetRequested &&
+                    !forceRecreateSession &&
                     requestSessionKey != null &&
                     existing != null &&
                     activeSessionKey == requestSessionKey &&
@@ -1180,12 +1235,16 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                     conversation = existing
                     reusedExisting = true
                     baseUsedTokens = activeSessionUsedTokens
+                    null
                 } else {
                     activeConversation = null
                     activeSessionKey = null
                     activeSessionUsedTokens = 0
-                    runCatching { existing?.close() }
+                    existing
                 }
+            }
+            if (conversationToClose != null) {
+                runCatching { conversationToClose.close() }
             }
 
             val effectiveInputTokens = if (reusedExisting) baseUsedTokens + estPromptTokens else estPromptTokens
@@ -1222,7 +1281,12 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 pendingFreshLoad = false
                 lastEngineLoadTimeMs to !fresh
             }
-            val streamBuffer = StreamingUiBuffer(flushIntervalMs = UI_STREAM_FLUSH_INTERVAL_MS)
+            val renderMode = if (enableStreamingFlush) cachedStreamRenderMode else StreamRenderMode.FULL
+            val bufferIntervalMs = renderMode.flushIntervalMs ?: STREAM_UI_FLUSH_INTERVAL_MS
+            val streamBuffer = StreamingUiBuffer(flushIntervalMs = bufferIntervalMs)
+            if (enableStreamingFlush) {
+                activeStreamBuffer = streamBuffer
+            }
             var recordedMetrics = false
             fun emitMetrics(
                 ttftMs: Long,
@@ -1285,7 +1349,10 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
             val flushMutex = Mutex()
 
             suspend fun flushBufferedUi(force: Boolean) {
-                if (!force && (cancelRequested || isClosed)) {
+                if (!enableStreamingFlush) {
+                    return
+                }
+                if (!force && (cancelRequested || isClosed || !streamBuffer.hasPendingChanges())) {
                     return
                 }
                 val targetContext = if (force) NonCancellable + Dispatchers.Default else Dispatchers.Default
@@ -1301,10 +1368,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                             inlineThought = parsed.thinkingText,
                             isStreaming = !force
                         )
-                        val sanitizedAnswer = ResponseSanitizer.sanitizeAssistantOutput(
-                            rawText = parsed.answerText,
-                            isStreaming = !force
-                        )
+                        val sanitizedAnswer = parsed.answerText
                         var emittedAny = false
                         if (combinedThinking != lastEmittedThinking) {
                             lastEmittedThinking = combinedThinking
@@ -1366,12 +1430,21 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 var rawFinishReason: String? = null
                 try {
                     coroutineScope {
-                        // Периодический сброс буфера не чаще 1 раза в 100 мс на Dispatchers.Default
-                        val flusherJob = launch(Dispatchers.Default) {
-                            while (isActive && !cancelRequested && !isClosed) {
-                                delay(UI_STREAM_FLUSH_INTERVAL_MS)
-                                flushBufferedUi(force = false)
+                        // Режим отрисовки UI при стриминге (только для UI-ответа CHAT_FINAL):
+                        // BEAUTIFUL (0 мс) — посимвольно при каждом чанке без таймера;
+                        // BALANCED (2000 мс) — батчинг раз в 2 секунды;
+                        // FULL (null) — без промежуточных обновлений, только финальный flush.
+                        val flushInterval = if (enableStreamingFlush) renderMode.flushIntervalMs else null
+                        val flushPerChunk = enableStreamingFlush && flushInterval == 0L
+                        val flusherJob = if (enableStreamingFlush && flushInterval != null && flushInterval > 0L) {
+                            launch(Dispatchers.Default) {
+                                while (isActive && !cancelRequested && !isClosed) {
+                                    delay(flushInterval)
+                                    flushBufferedUi(force = false)
+                                }
                             }
+                        } else {
+                            null
                         }
                         try {
                             currentConversation.sendMessageAsync(
@@ -1401,16 +1474,23 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                                         rawPiece = piece,
                                         channelThoughtPiece = channelThoughtPiece
                                     )
+                                    if (flushPerChunk) {
+                                        flushBufferedUi(force = false)
+                                    }
                                 }
                             }
                         } finally {
-                            flusherJob.cancel()
-                            withTimeoutOrNull(250L) { flusherJob.join() }
+                            if (flusherJob != null) {
+                                flusherJob.cancel()
+                                withTimeoutOrNull(250L) { flusherJob.join() }
+                            }
                         }
                     }
                 } finally {
                     // Мгновенный финальный сброс буфера (при завершении или отмене)
-                    runCatching { flushBufferedUi(force = true) }
+                    if (enableStreamingFlush) {
+                        runCatching { flushBufferedUi(force = true) }
+                    }
                 }
 
                 val endNs = System.nanoTime()
@@ -1555,6 +1635,9 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 )
                 LlmCallResult.Cancelled
             } catch (oom: OutOfMemoryError) {
+                if (enableStreamingFlush) {
+                    runCatching { flushBufferedUi(force = true) }
+                }
                 val totalMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
                 val rawLen = streamBuffer.totalRawLength()
                 emitMetrics(0L, totalMs, 0.0, rawLen, InferenceRunStatus.ERROR)
@@ -1565,6 +1648,9 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                     cause = oom
                 )
             } catch (e: LinkageError) {
+                if (enableStreamingFlush) {
+                    runCatching { flushBufferedUi(force = true) }
+                }
                 val totalMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
                 val rawLen = streamBuffer.totalRawLength()
                 val msg = e.localizedMessage ?: e.javaClass.simpleName
@@ -1580,10 +1666,12 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                     cause = e
                 )
             } catch (e: Exception) {
+                if (enableStreamingFlush) {
+                    runCatching { flushBufferedUi(force = true) }
+                }
                 val totalMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
                 val rawLen = streamBuffer.totalRawLength()
                 if (cancelRequested || isClosed) {
-                    runCatching { flushBufferedUi(force = true) }
                     emitMetrics(0L, totalMs, 0.0, rawLen, InferenceRunStatus.CANCELLED)
                     DiagnosticsLogStore.warn(DIAG_TAG, "Cancelled during exception ($roleLabel)")
                     LlmCallResult.Cancelled
@@ -1602,16 +1690,24 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                     )
                 }
             } finally {
+                if (activeStreamBuffer === streamBuffer) {
+                    activeStreamBuffer = null
+                }
                 if (!keepConversationAlive) {
-                    synchronized(nativeStateLock) {
-                        val toClose = conversation ?: activeConversation
-                        if (activeConversation === toClose) {
+                    val toClose = synchronized(nativeStateLock) {
+                        val target = conversation ?: activeConversation
+                        if (activeConversation === target) {
                             activeConversation = null
                             activeSessionKey = null
                             activeSessionUsedTokens = 0
                         }
-                        runCatching { toClose?.close() }
+                        target
                     }
+                    runCatching { toClose?.close() }
+                }
+                if (isClosed) {
+                    // Если close() был вызван во время активного декодирования, безопасно освобождаем ресурсы здесь под engineMutex
+                    closeInternal()
                 }
             }
         }
@@ -1831,6 +1927,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
             reuseSessionGroup = reuseSessionGroup,
             allowThinking = role == LlmTaskRole.CHAT_FINAL,
             roleLabel = role.name,
+            enableStreamingFlush = role == LlmTaskRole.CHAT_FINAL,
             onPartialThinking = onPartialThinking,
             onPartialText = onPartialText
         )
@@ -1914,17 +2011,16 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
     }
 
     private fun closeInternal() {
-        val hadEngine: Boolean
-        val hadConv: Boolean
+        val convToClose: Conversation?
+        val engToClose: Engine?
         val prevModel: String?
         synchronized(nativeStateLock) {
-            val conv = activeConversation
-            hadConv = conv != null
+            convToClose = activeConversation
             activeConversation = null
             activeSessionKey = null
             activeSessionUsedTokens = 0
-            val eng = engine
-            hadEngine = eng != null
+            pendingSessionReset = false
+            engToClose = engine
             prevModel = loadedModelPath
             engine = null
             loadedModelPath = null
@@ -1933,10 +2029,10 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
             thinkingEnabled = false
             lastEngineLoadTimeMs = 0L
             pendingFreshLoad = false
-            runCatching { conv?.close() }
-            runCatching { eng?.close() }
         }
-        if (hadEngine || hadConv) {
+        runCatching { convToClose?.close() }
+        runCatching { engToClose?.close() }
+        if (engToClose != null || convToClose != null) {
             val shortName = prevModel?.let { DiagnosticsLogStore.shortenModelId(it) } ?: "none"
             DiagnosticsLogStore.info(DIAG_TAG, "Engine/Session closed: $shortName")
         }
@@ -2008,6 +2104,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         private const val KEY_MODEL_NAME = "saved_model_name"
         private const val KEY_BACKEND_PREFERENCE = "saved_backend_preference"
         private const val KEY_MAX_NUM_TOKENS = "saved_max_num_tokens"
+        private const val KEY_STREAM_RENDER_MODE = "saved_stream_render_mode"
         private const val MODELS_DIR_NAME = "models"
         private const val CACHE_DIR_NAME = "litertlm_cache"
         private const val LITERTLM_EXTENSION = ".litertlm"
@@ -2019,7 +2116,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         private const val DIAG_TAG = "LiteRT-LM"
         private const val BACKEND_CPU = "CPU"
         private const val BACKEND_GPU = "GPU"
-        private const val UI_STREAM_FLUSH_INTERVAL_MS = StreamingUiBuffer.DEFAULT_FLUSH_INTERVAL_MS
+        const val STREAM_UI_FLUSH_INTERVAL_MS = StreamingUiBuffer.STREAM_UI_FLUSH_INTERVAL_MS
 
         private val statusCodeRegex = Regex("""Status\s+Code\s*:?\s*(\d+)""", RegexOption.IGNORE_CASE)
         private val THOUGHT_CHANNEL_KEYS = listOf("thought", "thinking", "reasoning")

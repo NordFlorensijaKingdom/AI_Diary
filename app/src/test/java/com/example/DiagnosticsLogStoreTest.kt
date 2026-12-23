@@ -291,6 +291,66 @@ class DiagnosticsLogStoreTest {
     }
 
     @Test
+    fun streamingUiBufferDefaultsToTwoSecondsAndFlushesRemainderOnForce() {
+        assertEquals(2_000L, StreamingUiBuffer.STREAM_UI_FLUSH_INTERVAL_MS)
+        assertEquals(2_000L, StreamingUiBuffer.DEFAULT_FLUSH_INTERVAL_MS)
+        assertEquals(2_000L, LocalLlmManager.STREAM_UI_FLUSH_INTERVAL_MS)
+
+        var nowMs = 10_000L
+        val buffer = StreamingUiBuffer(clockMs = { nowMs })
+        assertFalse(buffer.hasPendingChanges())
+
+        buffer.append("Часть 1")
+        assertTrue(buffer.hasPendingChanges())
+        val first = buffer.takeIfDue()
+        assertNotNull(first)
+        assertEquals("Часть 1", first!!.rawText)
+        assertFalse(buffer.hasPendingChanges())
+
+        nowMs = 11_999L
+        buffer.append(" · часть 2")
+        assertTrue(buffer.hasPendingChanges())
+        assertNull(buffer.takeIfDue())
+
+        nowMs = 12_000L
+        val second = buffer.takeIfDue()
+        assertNotNull(second)
+        assertEquals("Часть 1 · часть 2", second!!.rawText)
+        assertFalse(buffer.hasPendingChanges())
+
+        nowMs = 12_450L
+        buffer.append(" · хвост")
+        assertNull(buffer.takeIfDue())
+        val forced = buffer.takeIfDue(force = true)
+        assertNotNull(forced)
+        assertEquals("Часть 1 · часть 2 · хвост", forced!!.rawText)
+        assertFalse(buffer.hasPendingChanges())
+    }
+
+    @Test
+    fun streamRenderModeMapsIntervalsAndBeautifulFlushesImmediately() {
+        assertEquals(0L, StreamRenderMode.BEAUTIFUL.flushIntervalMs)
+        assertEquals(2_000L, StreamRenderMode.BALANCED.flushIntervalMs)
+        assertNull(StreamRenderMode.FULL.flushIntervalMs)
+
+        assertEquals(StreamRenderMode.BEAUTIFUL, StreamRenderMode.fromId("beautiful"))
+        assertEquals(StreamRenderMode.BALANCED, StreamRenderMode.fromId("BALANCED"))
+        assertEquals(StreamRenderMode.FULL, StreamRenderMode.fromId("full"))
+        assertEquals(StreamRenderMode.BALANCED, StreamRenderMode.fromId("unknown"))
+        assertEquals(StreamRenderMode.BALANCED, StreamRenderMode.fromId(null))
+
+        val nowMs = 5_000L
+        val buffer = StreamingUiBuffer(
+            flushIntervalMs = StreamRenderMode.BEAUTIFUL.flushIntervalMs!!,
+            clockMs = { nowMs }
+        )
+        buffer.append("А")
+        assertEquals("А", buffer.takeIfDue()?.rawText)
+        buffer.append("Б")
+        assertEquals("АБ", buffer.takeIfDue()?.rawText)
+    }
+
+    @Test
     fun npuLibraryStatusReportsUnavailableWhenMissingAndDetectsLibsWhenPresent() {
         val libDir = tempFolder.newFolder("npu_test_libs")
 

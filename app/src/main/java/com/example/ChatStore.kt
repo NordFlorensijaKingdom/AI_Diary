@@ -29,12 +29,37 @@ class ChatStore(context: Context, private val diaryStorage: DiaryStorage) {
         val pinnedChatId: String
     )
 
-    private fun chatDir(chatId: String): File = File(chatsRootDir, chatId)
+    private val backupIndexFile = File(context.filesDir, "$INDEX_FILE_NAME.bak")
+
+    private data class IndexReadResult(
+        val index: ChatsIndex,
+        val readFailed: Boolean = false
+    )
+
+    private fun sanitizeChatId(chatId: String): String {
+        val clean = chatId.trim()
+        require(
+            clean.isNotEmpty() &&
+                !clean.contains('\u0000') &&
+                !clean.contains('/') &&
+                !clean.contains('\\') &&
+                !clean.contains("..")
+        ) { "Invalid chatId: $chatId" }
+        val rootCanonical = runCatching { chatsRootDir.canonicalFile }.getOrElse { chatsRootDir.absoluteFile }
+        val candidate = File(rootCanonical, clean)
+        val candCanonical = runCatching { candidate.canonicalFile }.getOrElse { candidate.absoluteFile }
+        val rootPrefix = rootCanonical.path.let { if (it.endsWith(File.separator)) it else it + File.separator }
+        require(candCanonical.path.startsWith(rootPrefix)) { "chatId escapes chats root: $chatId" }
+        return clean
+    }
+
+    private fun chatDir(chatId: String): File = File(chatsRootDir, sanitizeChatId(chatId))
     private fun messagesFile(chatId: String): File = File(chatDir(chatId), MESSAGES_FILE_NAME)
 
     suspend fun loadOrInitIndex(defaultTitle: String): ChatsIndex = withContext(Dispatchers.IO) {
         storeMutex.withLock {
-        val loaded = readIndexInternal()
+        val loadedResult = readIndexResult()
+        val loaded = loadedResult.index
         if (loaded.chats.isNotEmpty()) {
             val validPinned = if (loaded.chats.any { it.id == loaded.pinnedChatId }) {
                 loaded.pinnedChatId
@@ -46,6 +71,20 @@ class ChatStore(context: Context, private val diaryStorage: DiaryStorage) {
                 writeIndexInternal(refreshed, validPinned)
             }
             return@withContext ChatsIndex(refreshed, validPinned)
+        }
+
+        if (loadedResult.readFailed) {
+            if (indexFile.exists()) {
+                val quarantine = File(indexFile.parentFile, "$INDEX_FILE_NAME.corrupt.${System.currentTimeMillis()}")
+                runCatching { indexFile.copyTo(quarantine, overwrite = true) }
+                Log.w(TAG, "Preserved corrupt chats index at ${quarantine.name}")
+            }
+            val recovered = recoverSessionsFromDisk()
+            if (recovered.isNotEmpty()) {
+                val pinned = recovered.first().id
+                writeIndexInternal(recovered, pinned)
+                return@withContext ChatsIndex(recovered.map { enrichSession(it) }, pinned)
+            }
         }
 
         val firstChat = ChatSession(
@@ -317,10 +356,28 @@ class ChatStore(context: Context, private val diaryStorage: DiaryStorage) {
         return session.copy(hasDiary = hasDiary)
     }
 
-    private fun readIndexInternal(): ChatsIndex {
-        if (!indexFile.exists()) return ChatsIndex(emptyList(), "")
+    private fun readIndexInternal(): ChatsIndex = readIndexResult().index
+
+    private fun readIndexResult(): IndexReadResult {
+        if (!indexFile.exists() && !backupIndexFile.exists()) {
+            return IndexReadResult(ChatsIndex(emptyList(), ""), readFailed = false)
+        }
+        val mainParse = if (indexFile.exists()) parseIndexFile(indexFile) else null
+        if (mainParse != null) {
+            return IndexReadResult(mainParse, readFailed = false)
+        }
+        val bakParse = if (backupIndexFile.exists()) parseIndexFile(backupIndexFile) else null
+        if (bakParse != null) {
+            Log.w(TAG, "Recovered chats index from backup file")
+            return IndexReadResult(bakParse, readFailed = false)
+        }
+        Log.w(TAG, "Both chats_index.json and backup failed to parse")
+        return IndexReadResult(ChatsIndex(emptyList(), ""), readFailed = true)
+    }
+
+    private fun parseIndexFile(file: File): ChatsIndex? {
         return try {
-            val root = JSONObject(indexFile.readText(Charsets.UTF_8))
+            val root = JSONObject(file.readText(Charsets.UTF_8))
             val pinned = root.optString("pinnedChatId", "")
             val array = root.optJSONArray("chats") ?: JSONArray()
             val chats = buildList {
@@ -344,9 +401,24 @@ class ChatStore(context: Context, private val diaryStorage: DiaryStorage) {
             }
             ChatsIndex(chats, pinned)
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to read chats index", e)
-            ChatsIndex(emptyList(), "")
+            Log.w(TAG, "Failed to read chats index from ${file.name}", e)
+            null
         }
+    }
+
+    private fun recoverSessionsFromDisk(): List<ChatSession> {
+        val dirs = chatsRootDir.listFiles()?.filter { it.isDirectory }.orEmpty()
+        val now = System.currentTimeMillis()
+        return dirs.mapNotNull { dir ->
+            val id = runCatching { sanitizeChatId(dir.name) }.getOrNull() ?: return@mapNotNull null
+            val lastMod = dir.lastModified().takeIf { it > 0L } ?: now
+            ChatSession(
+                id = id,
+                title = "Восстановленный чат",
+                createdAtMillis = lastMod,
+                updatedAtMillis = lastMod
+            )
+        }.sortedByDescending { it.updatedAtMillis }
     }
 
     private fun writeIndexInternal(chats: List<ChatSession>, pinnedChatId: String) {
@@ -371,7 +443,9 @@ class ChatStore(context: Context, private val diaryStorage: DiaryStorage) {
             })
         }
         try {
-            writeAtomicTextFile(indexFile, root.toString())
+            val serialized = root.toString()
+            writeAtomicTextFile(indexFile, serialized)
+            writeAtomicTextFile(backupIndexFile, serialized)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to write chats index", e)
         }

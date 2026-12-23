@@ -127,8 +127,12 @@ object MemoryOpsJsonParser {
             val parsedOps = mutableListOf<MemoryOp>()
             for (i in 0 until opsArray.length()) {
                 val obj = opsArray.optJSONObject(i) ?: continue
-                val opType = MemoryOpType.fromRaw(obj.optString("op", obj.optString("type", "")))
-                    ?: return Result.failure(IllegalArgumentException("Неизвестный тип операции в элементе #$i"))
+                val rawOp = obj.optString("op", obj.optString("type", ""))
+                val opType = MemoryOpType.fromRaw(rawOp)
+                if (opType == null) {
+                    DiagnosticsLogStore.warn("MemoryOpsParser", "Пропущена неизвестная операция #$i: '$rawOp'")
+                    continue
+                }
 
                 val rawClusterId = obj.optString("cluster_id", obj.optString("clusterId", "")).trim()
                 val clusterId = rawClusterId.takeIf { clusterIdRegex.matches(it) }?.uppercase()
@@ -147,8 +151,8 @@ object MemoryOpsJsonParser {
                     .map { it.trim().uppercase() }
                     .filter { clusterIdRegex.matches(it) }
                     .distinct()
-                val facts = readStringList(obj.opt("facts"))
-                    .ifEmpty { readStringList(obj.opt("fact")) }
+                val facts = readStringList(obj.opt("facts"), allowSplitString = false)
+                    .ifEmpty { readStringList(obj.opt("fact"), allowSplitString = false) }
                     .map { it.trim() }
                     .filter { it.isNotEmpty() }
 
@@ -190,16 +194,21 @@ object MemoryOpsJsonParser {
         }
     }
 
-    private fun readStringList(raw: Any?): List<String> = when (raw) {
+    private fun readStringList(raw: Any?, allowSplitString: Boolean = true): List<String> = when (raw) {
         is JSONArray -> buildList {
             for (i in 0 until raw.length()) {
                 val item = raw.optString(i, "").trim()
                 if (item.isNotEmpty()) add(item)
             }
         }
-        is String -> raw.split(',', ';')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
+        is String -> if (allowSplitString) {
+            raw.split(',', ';')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+        } else {
+            val single = raw.trim()
+            if (single.isNotEmpty()) listOf(single) else emptyList()
+        }
         else -> emptyList()
     }
 

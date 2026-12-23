@@ -378,10 +378,10 @@ object DiaryCodec {
                     idxMetaById.keys.forEach { add(it.uppercase()) }
                 }
                 var candidateNum = 1
-                var freeId = "C%02d".format(candidateNum)
+                var freeId = String.format(Locale.US, "C%02d", candidateNum)
                 while (freeId in usedIds) {
                     candidateNum++
-                    freeId = "C%02d".format(candidateNum)
+                    freeId = String.format(Locale.US, "C%02d", candidateNum)
                 }
                 currentId = freeId
                 currentTitle = "Общие факты"
@@ -644,7 +644,7 @@ object DiaryCodec {
                     .map { formatFactForMode(it, mode, dateStamp) }
                     .distinct()
                 if (newFacts.isEmpty()) continue
-                val newId = op.clusterId ?: "C%02d".format(nextCounter++)
+                val newId = op.clusterId ?: String.format(Locale.US, "C%02d", nextCounter++)
                 val newTitle = op.title?.takeIf { it.isNotBlank() } ?: "Заметки $newId"
                 val newDomain = op.domainTag ?: inferDomain(newTitle)
                 clusters.add(
@@ -838,7 +838,7 @@ object DiaryCodec {
             DiaryType.SMART_DETAILED,
             DiaryType.DETAILED,
             DiaryType.SMART_UNLIMITED -> {
-                if (clean.contains("(+20")) "- $clean" else "- $clean (+$dateTag)"
+                if (DATE_SUFFIX_REGEX.containsMatchIn(clean)) "- $clean" else "- $clean (+$dateTag)"
             }
         }
     }
@@ -982,7 +982,7 @@ object DiaryCodec {
             root.put("docLengths", docLengthsObj)
             root.put("terms", termsObj)
             indexFile.parentFile?.mkdirs()
-            indexFile.writeText(root.toString(), Charsets.UTF_8)
+            writeAtomicTextFile(indexFile, root.toString())
         } catch (_: Exception) {
             writeInvertedIndex(indexFile, clusters)
         }
@@ -1021,7 +1021,7 @@ object DiaryCodec {
             put("terms", termsJson)
         }
         indexFile.parentFile?.mkdirs()
-        indexFile.writeText(root.toString(), Charsets.UTF_8)
+        writeAtomicTextFile(indexFile, root.toString())
     }
 
     private fun tokenizeClusterForIndex(cluster: DiaryCluster): List<String> =
@@ -1079,6 +1079,7 @@ object DiaryCodec {
     }
 
     private const val TWO_LEVEL_THRESHOLD = 4
+    private val DATE_SUFFIX_REGEX = Regex("""\(\+20\d{2}(?:-\d{2})?(?:-\d{2})?\)""")
 
     private val STOP_WORDS = setOf(
         "и", "в", "во", "не", "что", "он", "на", "я", "с", "со", "как", "а", "то", "все", "она",

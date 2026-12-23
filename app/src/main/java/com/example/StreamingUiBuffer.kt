@@ -92,21 +92,24 @@ data class RawStreamSnapshot(
 
 /**
  * Потокобезопасный буфер накопления токенов с батчингом обновлений UI
- * (по умолчанию не чаще 1 раза в 100 мс) и счётчиком реальных сбросов `uiFlushCount`.
+ * (по умолчанию не чаще 1 раза в 2000 мс) и счётчиком реальных сбросов `uiFlushCount`.
  */
 class StreamingUiBuffer(
     val flushIntervalMs: Long = DEFAULT_FLUSH_INTERVAL_MS,
-    private val clockMs: () -> Long = { System.currentTimeMillis() }
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
     private val lock = Any()
     private val rawContent = StringBuilder()
     private val channelThought = StringBuilder()
+    @Volatile
     private var dirty = false
     private var lastFlushMs = -1L
     private val flushCounter = AtomicInteger(0)
 
     val uiFlushCount: Int
         get() = flushCounter.get()
+
+    fun hasPendingChanges(): Boolean = dirty
 
     fun append(rawPiece: String, channelThoughtPiece: String = "") {
         if (rawPiece.isEmpty() && channelThoughtPiece.isEmpty()) return
@@ -153,6 +156,7 @@ class StreamingUiBuffer(
     }
 
     companion object {
-        const val DEFAULT_FLUSH_INTERVAL_MS = 100L
+        const val STREAM_UI_FLUSH_INTERVAL_MS = 2_000L
+        const val DEFAULT_FLUSH_INTERVAL_MS = STREAM_UI_FLUSH_INTERVAL_MS
     }
 }

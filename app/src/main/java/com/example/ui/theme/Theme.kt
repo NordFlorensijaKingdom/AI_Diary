@@ -7,6 +7,7 @@ import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.unit.dp
 import com.example.ThemeMode
 
@@ -29,6 +30,7 @@ private val DarkColorScheme = darkColorScheme(
     surfaceContainerLow = NightSurfaceContainerLow,
     surfaceContainer = NightSurfaceContainer,
     surfaceContainerHigh = NightSurfaceContainerHigh,
+    surfaceContainerHighest = NightSurfaceContainerHighest,
     outline = NightOutline,
     outlineVariant = NightOutlineVariant,
     error = DarkError,
@@ -56,6 +58,7 @@ private val LightColorScheme = lightColorScheme(
     surfaceContainerLow = PaperSurfaceContainerLow,
     surfaceContainer = PaperSurfaceContainer,
     surfaceContainerHigh = PaperSurfaceContainerHigh,
+    surfaceContainerHighest = PaperSurfaceContainerHighest,
     outline = PaperOutline,
     outlineVariant = PaperOutlineVariant,
     error = LightError,
@@ -80,12 +83,24 @@ fun resolveDarkTheme(themeMode: ThemeMode): Boolean {
     }
 }
 
+internal fun darkPaletteScheme() = DarkColorScheme
+
+internal fun lightPaletteScheme() = LightColorScheme
+
 @Composable
 fun MyApplicationTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
+    customThemeOverrides: CustomThemeOverrides = CustomThemeOverrides(),
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    val colorScheme = remember(darkTheme, customThemeOverrides) {
+        val base = if (darkTheme) DarkColorScheme else LightColorScheme
+        applyCustomThemeOverrides(
+            base = base,
+            overrides = customThemeOverrides.overridesFor(darkTheme),
+            isDark = darkTheme
+        )
+    }
 
     MaterialTheme(
         colorScheme = colorScheme,

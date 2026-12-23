@@ -306,8 +306,7 @@ object ContextDeduplicator {
         val coveredCount = lineLemmas.count { l ->
             l in tail.lemmas || (l.length >= 4 && tail.lemmas.any { tl -> tl.startsWith(l) || l.startsWith(tl) })
         }
-        val ratio = coveredCount.toDouble() / lineLemmas.size.toDouble()
-        return ratio >= 0.88 && (lineLemmas.size - coveredCount) == 0
+        return coveredCount == lineLemmas.size
     }
 
     private fun extractContentLemmas(text: String): Set<String> {
@@ -447,7 +446,11 @@ object PromptBudgetAllocator {
         }
 
         var finalUserPrompt = assemble(safeMemory, pickedHistoryLines, safeQuery)
-        var finalEst = TokenEstimator.estimatePromptInputTokens(safeSystem, finalUserPrompt)
+        var finalEst = TokenEstimator.estimatePromptInputTokens(
+            safeSystem,
+            finalUserPrompt,
+            stage = TokenEstimator.PromptStage.DIRECT
+        )
 
         // Финальный защитный проход от погрешности суммирования estimateTokens (строго <= totalInputBudget)
         while (finalEst > totalInputBudget && pickedHistoryLines.isNotEmpty()) {
@@ -455,14 +458,30 @@ object PromptBudgetAllocator {
             pickedHistoryLines.removeFirst()
             droppedHistory++
             finalUserPrompt = assemble(safeMemory, pickedHistoryLines, safeQuery)
-            finalEst = TokenEstimator.estimatePromptInputTokens(safeSystem, finalUserPrompt)
+            finalEst = TokenEstimator.estimatePromptInputTokens(
+                safeSystem,
+                finalUserPrompt,
+                stage = TokenEstimator.PromptStage.DIRECT
+            )
         }
         while (finalEst > totalInputBudget && safeMemory.isNotEmpty()) {
             wasTrimmed = true
-            val nextLen = (safeMemory.length * 0.78).toInt()
-            safeMemory = if (nextLen < 80) "" else safeMemory.take(nextLen).substringBeforeLast('\n', safeMemory.take(nextLen)).trim()
+            var nextLen = (safeMemory.length * 0.78).toInt()
+            if (nextLen in 1 until safeMemory.length && Character.isLowSurrogate(safeMemory[nextLen])) {
+                nextLen--
+            }
+            safeMemory = if (nextLen < 80) {
+                ""
+            } else {
+                val slice = safeMemory.take(nextLen)
+                slice.substringBeforeLast('\n', slice).trim()
+            }
             finalUserPrompt = assemble(safeMemory, pickedHistoryLines, safeQuery)
-            finalEst = TokenEstimator.estimatePromptInputTokens(safeSystem, finalUserPrompt)
+            finalEst = TokenEstimator.estimatePromptInputTokens(
+                safeSystem,
+                finalUserPrompt,
+                stage = TokenEstimator.PromptStage.DIRECT
+            )
         }
 
         return AllocatedPrompt(

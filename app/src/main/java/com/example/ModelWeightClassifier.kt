@@ -137,11 +137,11 @@ object ModelWeightClassifier {
             when {
                 perfStats.avgTokensPerSec >= 18.0 && perfStats.avgTtftMs <= 1_200.0 && tier == ModelWeightTier.MEDIUM -> {
                     tier = ModelWeightTier.LIGHT
-                    reasons.add("быстрый рантайм (${"%.1f".format(perfStats.avgTokensPerSec)} tok/s)")
+                    reasons.add("быстрый рантайм (${String.format(java.util.Locale.US, "%.1f", perfStats.avgTokensPerSec)} tok/s)")
                 }
                 perfStats.avgTokensPerSec <= 5.5 && perfStats.avgTtftMs >= 4_500.0 && tier != ModelWeightTier.HEAVY -> {
                     tier = ModelWeightTier.HEAVY
-                    reasons.add("медленный рантайм (${"%.1f".format(perfStats.avgTokensPerSec)} tok/s)")
+                    reasons.add("медленный рантайм (${String.format(java.util.Locale.US, "%.1f", perfStats.avgTokensPerSec)} tok/s)")
                 }
             }
         }

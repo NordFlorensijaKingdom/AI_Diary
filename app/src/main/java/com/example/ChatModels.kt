@@ -46,6 +46,37 @@ enum class LlmBackendPreference(
     }
 }
 
+enum class StreamRenderMode(
+    val id: String,
+    val label: String,
+    val description: String,
+    val flushIntervalMs: Long?
+) {
+    BEAUTIFUL(
+        id = "beautiful",
+        label = "Красивый",
+        description = "Плавный посимвольный вывод текста по мере генерации",
+        flushIntervalMs = 0L
+    ),
+    BALANCED(
+        id = "balanced",
+        label = "Баланс",
+        description = "Обновление экрана каждые 2 секунды (меньше нагрузки на CPU)",
+        flushIntervalMs = StreamingUiBuffer.STREAM_UI_FLUSH_INTERVAL_MS
+    ),
+    FULL(
+        id = "full",
+        label = "Полный",
+        description = "Вывод ответа только после завершения генерации",
+        flushIntervalMs = null
+    );
+
+    companion object {
+        fun fromId(id: String?): StreamRenderMode =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: BALANCED
+    }
+}
+
 enum class DiaryWriteMode(val id: String, val title: String, val description: String) {
     USED_ONLY(
         id = "used_only",
@@ -276,6 +307,8 @@ data class ChatUiState(
     val activeChatId: String = "",
     val pinnedChatId: String = "",
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val customThemeOverrides: com.example.ui.theme.CustomThemeOverrides = com.example.ui.theme.CustomThemeOverrides(),
+    val streamRenderMode: StreamRenderMode = StreamRenderMode.BALANCED,
     val backendPreference: LlmBackendPreference = LlmBackendPreference.AUTO,
     val maxNumTokensPreference: Int = TokenEstimator.MAX_CONTEXT_TOKENS,
     val requestedMaxNumTokens: Int = TokenEstimator.MAX_CONTEXT_TOKENS,

@@ -37,9 +37,21 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.theme.JetBrainsMonoFontFamily
+
+private val TABLE_SEPARATOR_REGEX = Regex("""^\|[\s:|\-]+$""")
+private val HEADING_REGEX = Regex("""^(#{1,4})\s+(.+)$""")
+private val BULLET_REGEX = Regex("""^[-*•]\s+(.+)$""")
+private val ORDERED_REGEX = Regex("""^(\d+)\.\s+(.+)$""")
 
 private sealed class MdBlock {
     data class Heading(val level: Int, val text: String) : MdBlock()
@@ -62,6 +74,17 @@ fun MarkdownText(
     val bodyStyle = MaterialTheme.typography.bodyLarge.copy(color = textColor)
     val inlineCodeBg = MaterialTheme.colorScheme.surfaceContainerHigh
     val linkColor = MaterialTheme.colorScheme.primary
+    val uriHandler = LocalUriHandler.current
+    val onOpenSafeLink: (String) -> Unit = remember(uriHandler) {
+        { rawUrl ->
+            val trimmed = rawUrl.trim()
+            if (trimmed.startsWith("https://", ignoreCase = true) ||
+                trimmed.startsWith("http://", ignoreCase = true)
+            ) {
+                runCatching { uriHandler.openUri(trimmed) }
+            }
+        }
+    }
 
     Column(
         modifier = modifier,
@@ -76,8 +99,8 @@ fun MarkdownText(
                         else -> MaterialTheme.typography.titleMedium
                     }.copy(color = textColor, fontWeight = FontWeight.Bold)
 
-                    val styled = remember(block.text, inlineCodeBg, linkColor) {
-                        parseInlineMarkdown(block.text, inlineCodeBg, linkColor)
+                    val styled = remember(block.text, inlineCodeBg, linkColor, onOpenSafeLink) {
+                        parseInlineMarkdown(block.text, inlineCodeBg, linkColor, onOpenSafeLink)
                     }
                     Text(
                         text = styled,
@@ -86,8 +109,8 @@ fun MarkdownText(
                 }
 
                 is MdBlock.Paragraph -> {
-                    val styled = remember(block.text, inlineCodeBg, linkColor) {
-                        parseInlineMarkdown(block.text, inlineCodeBg, linkColor)
+                    val styled = remember(block.text, inlineCodeBg, linkColor, onOpenSafeLink) {
+                        parseInlineMarkdown(block.text, inlineCodeBg, linkColor, onOpenSafeLink)
                     }
                     Text(
                         text = styled,
@@ -96,8 +119,8 @@ fun MarkdownText(
                 }
 
                 is MdBlock.BulletItem -> {
-                    val styled = remember(block.text, inlineCodeBg, linkColor) {
-                        parseInlineMarkdown(block.text, inlineCodeBg, linkColor)
+                    val styled = remember(block.text, inlineCodeBg, linkColor, onOpenSafeLink) {
+                        parseInlineMarkdown(block.text, inlineCodeBg, linkColor, onOpenSafeLink)
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -117,8 +140,8 @@ fun MarkdownText(
                 }
 
                 is MdBlock.OrderedItem -> {
-                    val styled = remember(block.text, inlineCodeBg, linkColor) {
-                        parseInlineMarkdown(block.text, inlineCodeBg, linkColor)
+                    val styled = remember(block.text, inlineCodeBg, linkColor, onOpenSafeLink) {
+                        parseInlineMarkdown(block.text, inlineCodeBg, linkColor, onOpenSafeLink)
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -138,12 +161,13 @@ fun MarkdownText(
                 }
 
                 is MdBlock.Quote -> {
-                    val styled = remember(block.text, inlineCodeBg, linkColor) {
-                        parseInlineMarkdown(block.text, inlineCodeBg, linkColor)
+                    val styled = remember(block.text, inlineCodeBg, linkColor, onOpenSafeLink) {
+                        parseInlineMarkdown(block.text, inlineCodeBg, linkColor, onOpenSafeLink)
                     }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .height(IntrinsicSize.Min)
                             .clip(RoundedCornerShape(8.dp))
                             .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.55f))
                             .padding(vertical = 6.dp, horizontal = 10.dp)
@@ -151,7 +175,7 @@ fun MarkdownText(
                         Box(
                             modifier = Modifier
                                 .width(3.dp)
-                                .height(18.dp)
+                                .fillMaxHeight()
                                 .background(MaterialTheme.colorScheme.secondary, RoundedCornerShape(2.dp))
                         )
                         Spacer(Modifier.width(8.dp))
@@ -179,7 +203,8 @@ fun MarkdownText(
                         rows = block.rows,
                         textColor = textColor,
                         inlineCodeBg = inlineCodeBg,
-                        linkColor = linkColor
+                        linkColor = linkColor,
+                        onOpenSafeLink = onOpenSafeLink
                     )
                 }
 
@@ -220,7 +245,10 @@ private fun MarkdownCodeBlock(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                IconButton(onClick = { clipboard.setText(AnnotatedString(code)) }) {
+                IconButton(
+                    onClick = { clipboard.setText(AnnotatedString(code)) },
+                    modifier = Modifier.testTag("copy_code_button")
+                ) {
                     Icon(
                         imageVector = Icons.Outlined.ContentCopy,
                         contentDescription = "Копировать код",
@@ -252,7 +280,8 @@ private fun MarkdownTable(
     rows: List<List<String>>,
     textColor: Color,
     inlineCodeBg: Color,
-    linkColor: Color
+    linkColor: Color,
+    onOpenSafeLink: (String) -> Unit
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -271,8 +300,8 @@ private fun MarkdownTable(
                 horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 headers.forEach { cell ->
-                    val styledCell = remember(cell, inlineCodeBg, linkColor) {
-                        parseInlineMarkdown(cell, inlineCodeBg, linkColor)
+                    val styledCell = remember(cell, inlineCodeBg, linkColor, onOpenSafeLink) {
+                        parseInlineMarkdown(cell, inlineCodeBg, linkColor, onOpenSafeLink)
                     }
                     Text(
                         text = styledCell,
@@ -289,8 +318,8 @@ private fun MarkdownTable(
                 ) {
                     headers.indices.forEach { colIdx ->
                         val cell = row.getOrNull(colIdx).orEmpty()
-                        val styledCell = remember(cell, inlineCodeBg, linkColor) {
-                            parseInlineMarkdown(cell, inlineCodeBg, linkColor)
+                        val styledCell = remember(cell, inlineCodeBg, linkColor, onOpenSafeLink) {
+                            parseInlineMarkdown(cell, inlineCodeBg, linkColor, onOpenSafeLink)
                         }
                         Text(
                             text = styledCell,
@@ -352,7 +381,7 @@ private fun parseMarkdownBlocks(input: String): List<MdBlock> {
 
         // Table detection: | col | col | followed by | --- | --- |
         if (trimmed.startsWith("|") && i + 1 < lines.size &&
-            lines[i + 1].trim().matches(Regex("""^\|[\s:|\-]+$"""))
+            TABLE_SEPARATOR_REGEX.matches(lines[i + 1].trim())
         ) {
             flushParagraph()
             val headers = splitTableRow(trimmed)
@@ -367,7 +396,7 @@ private fun parseMarkdownBlocks(input: String): List<MdBlock> {
         }
 
         // Heading # .. ####
-        val headingMatch = Regex("""^(#{1,4})\s+(.+)$""").matchEntire(trimmed)
+        val headingMatch = HEADING_REGEX.matchEntire(trimmed)
         if (headingMatch != null) {
             flushParagraph()
             blocks.add(
@@ -390,7 +419,7 @@ private fun parseMarkdownBlocks(input: String): List<MdBlock> {
         }
 
         // Bullet list
-        val bulletMatch = Regex("""^[-*•]\s+(.+)$""").matchEntire(trimmed)
+        val bulletMatch = BULLET_REGEX.matchEntire(trimmed)
         if (bulletMatch != null) {
             flushParagraph()
             blocks.add(MdBlock.BulletItem(bulletMatch.groupValues[1]))
@@ -399,7 +428,7 @@ private fun parseMarkdownBlocks(input: String): List<MdBlock> {
         }
 
         // Ordered list
-        val orderedMatch = Regex("""^(\d+)\.\s+(.+)$""").matchEntire(trimmed)
+        val orderedMatch = ORDERED_REGEX.matchEntire(trimmed)
         if (orderedMatch != null) {
             flushParagraph()
             blocks.add(
@@ -430,7 +459,8 @@ private fun splitTableRow(line: String): List<String> {
 private fun parseInlineMarkdown(
     text: String,
     inlineCodeBg: Color,
-    linkColor: Color
+    linkColor: Color,
+    onOpenSafeLink: (String) -> Unit
 ): AnnotatedString {
     return buildAnnotatedString {
         var idx = 0
@@ -456,7 +486,7 @@ private fun parseInlineMarkdown(
                     val end = text.indexOf(delim, idx + 2)
                     if (end != -1) {
                         withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                            append(parseInlineMarkdown(text.substring(idx + 2, end), inlineCodeBg, linkColor))
+                            append(parseInlineMarkdown(text.substring(idx + 2, end), inlineCodeBg, linkColor, onOpenSafeLink))
                         }
                         idx = end + 2
                     } else {
@@ -503,13 +533,26 @@ private fun parseInlineMarkdown(
                         val closeParen = text.indexOf(')', closeBracket + 2)
                         if (closeParen != -1) {
                             val label = text.substring(idx + 1, closeBracket)
-                            withStyle(
-                                SpanStyle(
-                                    color = linkColor,
-                                    textDecoration = TextDecoration.Underline,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            ) {
+                            val rawUrl = text.substring(closeBracket + 2, closeParen).trim()
+                            val isSafeHttp = rawUrl.startsWith("https://", ignoreCase = true) ||
+                                rawUrl.startsWith("http://", ignoreCase = true)
+                            if (isSafeHttp) {
+                                withLink(
+                                    LinkAnnotation.Url(
+                                        url = rawUrl,
+                                        styles = TextLinkStyles(
+                                            style = SpanStyle(
+                                                color = linkColor,
+                                                textDecoration = TextDecoration.Underline,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        ),
+                                        linkInteractionListener = { onOpenSafeLink(rawUrl) }
+                                    )
+                                ) {
+                                    append(label)
+                                }
+                            } else {
                                 append(label)
                             }
                             idx = closeParen + 1

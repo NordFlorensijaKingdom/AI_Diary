@@ -29,8 +29,6 @@ import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -119,7 +117,10 @@ fun ChatDrawerContent(
                     Text(
                         text = stringResource(R.string.action_settings),
                         style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -151,7 +152,10 @@ fun ChatDrawerContent(
                         Text(
                             text = stringResource(R.string.action_diagnostics),
                             style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -175,7 +179,10 @@ fun ChatDrawerContent(
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = stringResource(R.string.action_new_chat),
-                    style = MaterialTheme.typography.labelLarge
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
@@ -253,12 +260,22 @@ fun ChatDrawerContent(
                     enabled = renameDraft.isNotBlank(),
                     modifier = Modifier.testTag("confirm_rename_chat_button")
                 ) {
-                    Text(stringResource(R.string.action_save))
+                    Text(
+                        text = stringResource(R.string.action_save),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             },
             dismissButton = {
                 TextButton(onClick = { chatToRenameId = null }) {
-                    Text(stringResource(R.string.action_cancel))
+                    Text(
+                        text = stringResource(R.string.action_cancel),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         )
@@ -291,12 +308,22 @@ fun ChatDrawerContent(
                     ),
                     modifier = Modifier.testTag("confirm_delete_chat_button")
                 ) {
-                    Text(stringResource(R.string.action_delete))
+                    Text(
+                        text = stringResource(R.string.action_delete),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             },
             dismissButton = {
                 TextButton(onClick = { chatToDeleteId = null }) {
-                    Text(stringResource(R.string.action_cancel))
+                    Text(
+                        text = stringResource(R.string.action_cancel),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         )
@@ -391,16 +418,21 @@ private fun DrawerChatRow(
                     )
                 }
 
-                DropdownMenu(
+                StyledAnchoredPopup(
                     expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false }
+                    onDismissRequest = { menuExpanded = false },
+                    placement = PopupAnchorPlacement.BELOW_OR_ABOVE,
+                    alignEnd = true,
+                    minWidth = 196.dp,
+                    maxWidth = 240.dp,
+                    popupTestTag = "chat_options_popup"
                 ) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.action_rename_chat)) },
+                    StyledPopupMenuItem(
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Outlined.Edit,
-                                contentDescription = null
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         },
                         onClick = {
@@ -408,14 +440,17 @@ private fun DrawerChatRow(
                             onRequestRename()
                         },
                         modifier = Modifier.testTag("menu_rename_chat")
-                    )
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = stringResource(R.string.action_delete_chat),
-                                color = MaterialTheme.colorScheme.error
-                            )
-                        },
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_rename_chat),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    StyledPopupMenuItem(
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Outlined.DeleteOutline,
@@ -428,7 +463,16 @@ private fun DrawerChatRow(
                             onRequestDelete()
                         },
                         modifier = Modifier.testTag("menu_delete_chat")
-                    )
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_delete_chat),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }

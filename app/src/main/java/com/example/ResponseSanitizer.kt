@@ -59,30 +59,40 @@ object ResponseSanitizer {
 
     fun splitThinkingAndAnswer(rawText: String, isStreaming: Boolean): ParsedAssistantResponse {
         if (rawText.isEmpty()) return ParsedAssistantResponse("", "")
+        val hasAngle = rawText.indexOf('<') >= 0
+        val hasBracket = rawText.indexOf('[') >= 0
+        if (!hasAngle && !hasBracket) {
+            val noLeadingBreaks = rawText.trimStart('\r', '\n', ' ')
+            val finalAnswer = if (isStreaming) noLeadingBreaks else noLeadingBreaks.trimEnd()
+            return ParsedAssistantResponse(thinkingText = "", answerText = finalAnswer)
+        }
         val thoughts = mutableListOf<String>()
         var hasUnclosedThought = false
-        var remaining = thoughtOpenCloseRegex.replace(rawText) { match ->
-            val captured = match.groupValues.drop(1).firstOrNull { it.isNotEmpty() }.orEmpty().trim()
-            if (captured.isNotEmpty()) {
-                thoughts.add(captured)
+        var remaining = rawText
+        if (hasAngle) {
+            remaining = thoughtOpenCloseRegex.replace(remaining) { match ->
+                val captured = match.groupValues.drop(1).firstOrNull { it.isNotEmpty() }.orEmpty().trim()
+                if (captured.isNotEmpty()) {
+                    thoughts.add(captured)
+                }
+                ""
             }
-            ""
-        }
 
-        val unclosedMatch = unclosedThoughtRegex.find(remaining)
-        if (unclosedMatch != null) {
-            hasUnclosedThought = true
-            val captured = unclosedMatch.groupValues[1].trim()
-            if (captured.isNotEmpty()) {
-                thoughts.add(captured)
-            }
-            remaining = remaining.substring(0, unclosedMatch.range.first)
-        } else if (isStreaming) {
-            val trimmedTailStart = remaining.lastIndexOf('<')
-            if (trimmedTailStart >= 0) {
-                val tail = remaining.substring(trimmedTailStart).lowercase()
-                if (tail.length < 20 && partialThoughtTagPrefixes.any { it.startsWith(tail) }) {
-                    remaining = remaining.substring(0, trimmedTailStart)
+            val unclosedMatch = unclosedThoughtRegex.find(remaining)
+            if (unclosedMatch != null) {
+                hasUnclosedThought = true
+                val captured = unclosedMatch.groupValues[1].trim()
+                if (captured.isNotEmpty()) {
+                    thoughts.add(captured)
+                }
+                remaining = remaining.substring(0, unclosedMatch.range.first)
+            } else if (isStreaming) {
+                val trimmedTailStart = remaining.lastIndexOf('<')
+                if (trimmedTailStart >= 0) {
+                    val tail = remaining.substring(trimmedTailStart).lowercase()
+                    if (tail.length < 20 && partialThoughtTagPrefixes.any { it.startsWith(tail) }) {
+                        remaining = remaining.substring(0, trimmedTailStart)
+                    }
                 }
             }
         }
@@ -122,6 +132,10 @@ object ResponseSanitizer {
 
     private fun sanitizeAnswerBody(rawText: String, isStreaming: Boolean): String {
         if (rawText.isEmpty()) return ""
+        if (rawText.indexOf('[') < 0) {
+            val noLeadingBreaks = rawText.trimStart('\r', '\n', ' ')
+            return if (isStreaming) noLeadingBreaks else noLeadingBreaks.trimEnd()
+        }
         var cleaned = rawText
         cleaned = completeMemoryBlockRegex.replace(cleaned, "")
         cleaned = completeDocSummaryBlockRegex.replace(cleaned, "")
