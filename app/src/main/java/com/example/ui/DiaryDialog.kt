@@ -93,12 +93,14 @@ fun DiaryEditorDialog(
     chatTitle: String,
     diaryState: DiaryState,
     diaryEnabled: Boolean,
+    remindersEnabled: Boolean = true,
     activeReadType: DiaryType,
     activeRolePrompt: String,
     messagesSinceUpdate: Int,
     autoUpdateThreshold: Int,
     canRunModelUpdate: Boolean,
     onChangeDiaryEnabled: (Boolean) -> Unit,
+    onChangeRemindersEnabled: (Boolean) -> Unit = {},
     onChangeReadType: (DiaryType) -> Unit,
     onChangeRolePrompt: (String) -> Unit,
     onChangeAutoUpdateThreshold: (Int) -> Unit,
@@ -248,6 +250,7 @@ fun DiaryEditorDialog(
                         DiarySettingsTab(
                             diaryState = diaryState,
                             diaryEnabled = diaryEnabled,
+                            remindersEnabled = remindersEnabled,
                             activeReadType = activeReadType,
                             activeRolePrompt = activeRolePrompt,
                             messagesSinceUpdate = messagesSinceUpdate,
@@ -257,6 +260,7 @@ fun DiaryEditorDialog(
                             readDropdownExpanded = readDropdownExpanded,
                             onReadDropdownExpandedChange = { readDropdownExpanded = it },
                             onChangeDiaryEnabled = onChangeDiaryEnabled,
+                            onChangeRemindersEnabled = onChangeRemindersEnabled,
                             onChangeReadType = onChangeReadType,
                             onOpenRoleDialog = { showRoleDialog = true },
                             onChangeAutoUpdateThreshold = onChangeAutoUpdateThreshold,
@@ -377,7 +381,7 @@ private fun DiaryFilesAndClustersTab(
                 verticalAlignment = Alignment.Top
             ) {
                 Text(
-                    text = "Кластеров: ${diaryState.clusterCount} · Шардов: ${diaryState.shardCount} · Файлов .txt: $fileCount",
+                    text = "Тем: ${diaryState.clusterCount} · Файлов: $fileCount",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f)
@@ -390,12 +394,12 @@ private fun DiaryFilesAndClustersTab(
                 )
             }
             Text(
-                text = "Индекс: $indexSizeText · Поиск: ${diaryState.lastSearchTimeMs} мс · Затронуто файлов: ${diaryState.lastTouchedFilesCount}",
+                text = "Указатель: $indexSizeText · Затронуто файлов: ${diaryState.lastTouchedFilesCount}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
-                text = "Проиндексировано сообщений: ${diaryState.totalIndexedMessages}",
+                text = "Обработано сообщений: ${diaryState.totalIndexedMessages}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -403,19 +407,16 @@ private fun DiaryFilesAndClustersTab(
             diaryState.lastConsolidationReport?.let { report ->
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
                 Text(
-                    text = "Лог консолидации: MERGE ${report.mergeCount} · NEW ${report.newCount} · " +
-                        "LINK ${report.linkCount} · REPLACE ${report.replaceCount} · SKIP ${report.skipCount}",
+                    text = "Последнее обновление: объединено ${report.mergeCount} · новых ${report.newCount} · " +
+                        "связей ${report.linkCount} · замен ${report.replaceCount} · пропущено ${report.skipCount}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
                 val extras = buildList {
-                    add("Файлов .txt: ${report.touchedFilesCount}")
-                    if (report.promptEstimatedTokens > 0) add("Промпт ~${report.promptEstimatedTokens} т.")
-                    if (report.deduplicatedNewToMergeCount > 0) add("NEW→MERGE: ${report.deduplicatedNewToMergeCount}")
-                    if (report.droppedByConfidenceCount > 0) add("Отсеяно (conf): ${report.droppedByConfidenceCount}")
-                    if (report.droppedByImportanceCount > 0) add("Отсеяно (imp): ${report.droppedByImportanceCount}")
-                    if (report.usedRetry) add("JSON-повтор")
-                    if (report.fallbackLogged) add("Fallback tail log")
+                    add("Обновлено файлов: ${report.touchedFilesCount}")
+                    if (report.deduplicatedNewToMergeCount > 0) add("Объединено дублей: ${report.deduplicatedNewToMergeCount}")
+                    if (report.usedRetry) add("Повторная обработка")
+                    if (report.fallbackLogged) add("Не удалось распознать часть ответа")
                 }.joinToString(" · ")
                 Text(
                     text = extras,
@@ -427,10 +428,10 @@ private fun DiaryFilesAndClustersTab(
             diaryState.lastIntegrityReport?.let { integrity ->
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
                 val text = if (integrity.brokenLinksFound.isEmpty() && integrity.missingFiles.isEmpty()) {
-                    "Связи и индекс проверены: ${integrity.checkedClusters} кластеров, " +
-                        "исправлено асимметрий: ${integrity.asymmetricLinksRepaired}"
+                    "Дневник проверен: ${integrity.checkedClusters} тем, " +
+                        "исправлено связей: ${integrity.asymmetricLinksRepaired}"
                 } else {
-                    "Битых ссылок: ${integrity.brokenLinksFound.size}, отсутств. файлов: ${integrity.missingFiles.size}"
+                    "Неточных связей: ${integrity.brokenLinksFound.size}, не хватает файлов: ${integrity.missingFiles.size}"
                 }
                 Text(
                     text = text,
@@ -583,7 +584,7 @@ private fun DiaryFilesAndClustersTab(
     Spacer(Modifier.height(14.dp))
 
     Text(
-        text = "Кластеры и межфайловые связи",
+        text = "Темы и связи",
         style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.onSurface
     )
@@ -604,13 +605,13 @@ private fun DiaryFilesAndClustersTab(
         }
     } else {
         val fileByClusterId = remember(diaryState.clusters) {
-            diaryState.clusters.associate { it.clusterId to it.filePath }
+            diaryState.clusters.associate { it.clusterId to it.title }
         }
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             diaryState.clusters.forEach { cluster ->
                 ClusterMetadataCard(
                     cluster = cluster,
-                    fileByClusterId = fileByClusterId,
+                    titleByClusterId = fileByClusterId,
                     isFileSelected = diaryState.selectedFilePath == cluster.filePath,
                     onClick = { onSelectDiaryFile(cluster.filePath) }
                 )
@@ -621,7 +622,7 @@ private fun DiaryFilesAndClustersTab(
     Spacer(Modifier.height(14.dp))
 
     Text(
-        text = "Файлы .txt (только просмотр)",
+        text = "Записи дневника (только просмотр)",
         style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.onSurface
     )
@@ -629,7 +630,7 @@ private fun DiaryFilesAndClustersTab(
 
     if (diaryState.files.isEmpty()) {
         Text(
-            text = "Файлы шардов появятся после первой консолидации дневника.",
+            text = "Записи появятся после первого обновления дневника.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -695,7 +696,7 @@ private fun DiaryFilesAndClustersTab(
 @Composable
 private fun ClusterMetadataCard(
     cluster: ManifestClusterEntry,
-    fileByClusterId: Map<String, String>,
+    titleByClusterId: Map<String, String>,
     isFileSelected: Boolean,
     onClick: () -> Unit
 ) {
@@ -721,34 +722,14 @@ private fun ClusterMetadataCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Text(
-                            text = cluster.clusterId,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                        )
-                    }
-                    Text(
-                        text = cluster.title,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                }
+                Text(
+                    text = cluster.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHighest,
                     shape = RoundedCornerShape(8.dp)
@@ -765,37 +746,34 @@ private fun ClusterMetadataCard(
             }
 
             Text(
-                text = "Файл: ${cluster.filePath} · Фактов: ${cluster.factCount} (~${cluster.approxTokens} т.)",
+                text = "Фактов: ${cluster.factCount}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
             if (cluster.links.isNotEmpty()) {
-                val resolvedLinks = cluster.links.joinToString(", ") { linkedId ->
-                    val targetFile = fileByClusterId[linkedId]
-                    if (targetFile != null && targetFile != cluster.filePath) {
-                        "$linkedId ($targetFile)"
-                    } else {
-                        linkedId
+                val resolvedLinks = cluster.links.mapNotNull { linkedId ->
+                    titleByClusterId[linkedId]
+                }.distinct().joinToString(", ")
+                if (resolvedLinks.isNotBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Link,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Связано: $resolvedLinks",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Link,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Text(
-                        text = "Связи: $resolvedLinks",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
                 }
             }
         }
@@ -807,6 +785,7 @@ private fun ClusterMetadataCard(
 private fun DiarySettingsTab(
     diaryState: DiaryState,
     diaryEnabled: Boolean,
+    remindersEnabled: Boolean,
     activeReadType: DiaryType,
     activeRolePrompt: String,
     messagesSinceUpdate: Int,
@@ -816,6 +795,7 @@ private fun DiarySettingsTab(
     readDropdownExpanded: Boolean,
     onReadDropdownExpandedChange: (Boolean) -> Unit,
     onChangeDiaryEnabled: (Boolean) -> Unit,
+    onChangeRemindersEnabled: (Boolean) -> Unit,
     onChangeReadType: (DiaryType) -> Unit,
     onOpenRoleDialog: () -> Unit,
     onChangeAutoUpdateThreshold: (Int) -> Unit,
@@ -867,6 +847,54 @@ private fun DiarySettingsTab(
         }
     }
 
+    Spacer(Modifier.height(10.dp))
+
+    Surface(
+        color = if (remindersEnabled) {
+            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable { onChangeRemindersEnabled(!remindersEnabled) }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.reminders_enabled_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = stringResource(
+                        if (remindersEnabled) {
+                            R.string.reminders_enabled_subtitle
+                        } else {
+                            R.string.reminders_disabled_subtitle
+                        }
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = remindersEnabled,
+                onCheckedChange = onChangeRemindersEnabled,
+                modifier = Modifier.testTag("chat_reminders_enabled_switch")
+            )
+        }
+    }
+
     Spacer(Modifier.height(12.dp))
 
     Surface(
@@ -881,8 +909,8 @@ private fun DiarySettingsTab(
                 verticalAlignment = Alignment.Top
             ) {
                 Text(
-                    text = "Кластеров: ${diaryState.clusterCount}" +
-                        (if (diaryState.shardCount > 0) " · Шардов: ${diaryState.shardCount}" else ""),
+                    text = "Тем: ${diaryState.clusterCount}" +
+                        (if (diaryState.files.isNotEmpty()) " · Файлов: ${diaryState.files.size}" else ""),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f)

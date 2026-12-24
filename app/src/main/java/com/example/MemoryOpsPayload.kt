@@ -106,6 +106,7 @@ data class DiaryFileInfo(
 object MemoryOpsJsonParser {
 
     private val clusterIdRegex = Regex("""C\d+""", RegexOption.IGNORE_CASE)
+    private val codeFenceRegex = Regex("""```(?:json)?""", RegexOption.IGNORE_CASE)
 
     fun parse(rawResponse: String): Result<MemoryOpsPayload> {
         val jsonSlice = extractJsonSlice(rawResponse)
@@ -127,22 +128,22 @@ object MemoryOpsJsonParser {
             val parsedOps = mutableListOf<MemoryOp>()
             for (i in 0 until opsArray.length()) {
                 val obj = opsArray.optJSONObject(i) ?: continue
-                val rawOp = obj.optString("op", obj.optString("type", ""))
+                val rawOp = obj.optNonNullString("op").ifEmpty { obj.optNonNullString("type") }
                 val opType = MemoryOpType.fromRaw(rawOp)
                 if (opType == null) {
                     DiagnosticsLogStore.warn("MemoryOpsParser", "Пропущена неизвестная операция #$i: '$rawOp'")
                     continue
                 }
 
-                val rawClusterId = obj.optString("cluster_id", obj.optString("clusterId", "")).trim()
+                val rawClusterId = obj.optNonNullString("cluster_id").ifEmpty { obj.optNonNullString("clusterId") }
                 val clusterId = rawClusterId.takeIf { clusterIdRegex.matches(it) }?.uppercase()
 
-                val title = obj.optString("title", "").trim().ifEmpty { null }
-                val topic = obj.optString("topic", obj.optString("domain", "")).trim().ifEmpty { null }
-                val targetShard = obj.optString("target_shard", obj.optString("targetShard", "")).trim().ifEmpty { null }
-                val replaceTarget = obj.optString("replace_target", obj.optString("replaceTarget", "")).trim().ifEmpty { null }
-                val datePeriod = obj.optString("date_period", obj.optString("date", "")).trim().ifEmpty { null }
-                val skipReason = obj.optString("skip_reason", obj.optString("reason", "")).trim().ifEmpty { null }
+                val title = obj.optNonNullString("title").ifEmpty { null }
+                val topic = obj.optNonNullString("topic").ifEmpty { obj.optNonNullString("domain") }.ifEmpty { null }
+                val targetShard = obj.optNonNullString("target_shard").ifEmpty { obj.optNonNullString("targetShard") }.ifEmpty { null }
+                val replaceTarget = obj.optNonNullString("replace_target").ifEmpty { obj.optNonNullString("replaceTarget") }.ifEmpty { null }
+                val datePeriod = obj.optNonNullString("date_period").ifEmpty { obj.optNonNullString("date") }.ifEmpty { null }
+                val skipReason = obj.optNonNullString("skip_reason").ifEmpty { obj.optNonNullString("reason") }.ifEmpty { null }
 
                 val tags = readStringList(obj.opt("tags"))
                 val entities = readStringList(obj.opt("entities"))
@@ -156,7 +157,7 @@ object MemoryOpsJsonParser {
                     .map { it.trim() }
                     .filter { it.isNotEmpty() }
 
-                val importance = FactImportance.fromRaw(obj.optString("importance", "medium"))
+                val importance = FactImportance.fromRaw(obj.optNonNullString("importance").ifEmpty { "medium" })
                 val rawConf = if (obj.has("confidence") && !obj.isNull("confidence")) {
                     obj.optDouble("confidence", 0.8)
                 } else {
@@ -194,11 +195,16 @@ object MemoryOpsJsonParser {
         }
     }
 
+    private fun JSONObject.optNonNullString(key: String): String =
+        if (has(key) && !isNull(key)) optString(key, "").trim() else ""
+
     private fun readStringList(raw: Any?, allowSplitString: Boolean = true): List<String> = when (raw) {
         is JSONArray -> buildList {
             for (i in 0 until raw.length()) {
-                val item = raw.optString(i, "").trim()
-                if (item.isNotEmpty()) add(item)
+                if (!raw.isNull(i)) {
+                    val item = raw.optString(i, "").trim()
+                    if (item.isNotEmpty()) add(item)
+                }
             }
         }
         is String -> if (allowSplitString) {
@@ -214,7 +220,7 @@ object MemoryOpsJsonParser {
 
     private fun extractJsonSlice(raw: String): String? {
         val cleaned = raw
-            .replace(Regex("""```(?:json)?""", RegexOption.IGNORE_CASE), "")
+            .replace(codeFenceRegex, "")
             .replace("```", "")
             .trim()
         if (cleaned.isEmpty()) return null
@@ -222,7 +228,19 @@ object MemoryOpsJsonParser {
         val firstBrace = cleaned.indexOf('{')
         val firstBracket = cleaned.indexOf('[')
         val start = when {
-            firstBrace >= 0 && firstBracket >= 0 -> minOf(firstBrace, firstBracket)
+            firstBrace >= 0 && firstBracket >= 0 -> {
+                if (firstBracket < firstBrace) {
+                    val nextNonSpaceIdx = ((firstBracket + 1) until cleaned.length)
+                        .firstOrNull { !cleaned[it].isWhitespace() }
+                    if (nextNonSpaceIdx != null && (cleaned[nextNonSpaceIdx] == '{' || cleaned[nextNonSpaceIdx] == ']')) {
+                        firstBracket
+                    } else {
+                        firstBrace
+                    }
+                } else {
+                    firstBrace
+                }
+            }
             firstBrace >= 0 -> firstBrace
             firstBracket >= 0 -> firstBracket
             else -> return null

@@ -157,6 +157,10 @@ object DiarySearchEngine {
             }
         }
 
+        val exactSignalRegexes = exactSignals.map { sig ->
+            sig to Regex("""(?<![а-яёa-z0-9])${Regex.escape(sig)}(?![а-яёa-z0-9])""", RegexOption.IGNORE_CASE)
+        }
+
         // 2. Скоринг по паспорту индекса: topic, title, tags, entities, aliases, exact dates/IDs, tier
         entries.forEach { entry ->
             val cid = entry.clusterId.uppercase()
@@ -169,8 +173,7 @@ object DiarySearchEngine {
             }
 
             // Точное совпадение даты / кода / версии в метаданных по границе слова (чтобы C1 не совпадал с C10)
-            exactSignals.forEach { sig ->
-                val sigRegex = Regex("""(?<![а-яёa-z0-9])${Regex.escape(sig)}(?![а-яёa-z0-9])""", RegexOption.IGNORE_CASE)
+            exactSignalRegexes.forEach { (sig, sigRegex) ->
                 val inDate = entry.updatedAtIso.startsWith(sig, ignoreCase = true)
                 val inEntOrAlias = entry.entities.any { sigRegex.containsMatchIn(it) } ||
                     entry.aliases.any { sigRegex.containsMatchIn(it) } ||

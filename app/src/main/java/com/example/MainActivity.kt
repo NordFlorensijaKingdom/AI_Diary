@@ -17,7 +17,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -25,6 +27,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.ChatScreen
@@ -40,6 +43,8 @@ class MainActivity : ComponentActivity() {
 
     private val chatViewModel: ChatViewModel by viewModels()
     private var lastStoragePermissionState: Boolean? = null
+    private var lastPermissionsSummary: String? = null
+    private var pendingOpenCalendarFromIntent by mutableStateOf(false)
 
     private val legacyStoragePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -88,29 +93,126 @@ class MainActivity : ComponentActivity() {
                 val reminders by chatViewModel.reminders.collectAsStateWithLifecycle()
                 val pendingNotifPerm by chatViewModel.pendingNotificationPermissionRequest.collectAsStateWithLifecycle()
 
-                val notificationPermissionLauncher = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.RequestPermission()
-                ) { granted ->
-                    if (!granted) {
-                        uiScope.launch {
-                            snackbarHostState.showSnackbar(
-                                getString(R.string.calendar_notifications_denied)
-                            )
+                val appPermsPrefs = remember {
+                    getSharedPreferences(APP_PERMS_PREFS, MODE_PRIVATE)
+                }
+
+                fun showNotificationSettingsSnackbar(message: String) {
+                    uiScope.launch {
+                        val result = snackbarHostState.showSnackbar(
+                            message = message,
+                            actionLabel = getString(R.string.diagnostics_notif_settings_action),
+                            duration = SnackbarDuration.Long
+                        )
+                        if (result == SnackbarResult.ActionPerformed) {
+                            openAppNotificationSettings()
                         }
                     }
                 }
 
-                fun ensureNotificationPermissionIfNeeded() {
+                val notificationPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    appPermsPrefs.edit()
+                        .putBoolean(KEY_HAS_REQUESTED_POST_NOTIFICATIONS, true)
+                        .apply()
+                    val statusAfter = chatViewModel.getReminderPermissionsStatus()
+                    lastPermissionsSummary = statusAfter.formatCompactSummary()
+                    if (granted) {
+                        DiagnosticsLogStore.info(
+                            "Notifications",
+                            "Разрешение POST_NOTIFICATIONS выдано пользователем (${statusAfter.formatCompactSummary()})"
+                        )
+                        if (!statusAfter.notificationsEnabled) {
+                            showNotificationSettingsSnackbar(
+                                getString(R.string.diagnostics_notif_all_disabled_notice)
+                            )
+                        }
+                    } else {
+                        DiagnosticsLogStore.warn(
+                            "Notifications",
+                            "Разрешение POST_NOTIFICATIONS отклонено пользователем (${statusAfter.formatCompactSummary()})"
+                        )
+                        showNotificationSettingsSnackbar(
+                            getString(R.string.calendar_notifications_denied)
+                        )
+                    }
+                }
+
+                fun ensureNotificationPermissionIfNeeded(openSettingsIfPermanentlyDenied: Boolean = false) {
+                    val status = chatViewModel.getReminderPermissionsStatus()
+                    val summary = status.formatCompactSummary()
+                    if (lastPermissionsSummary != summary) {
+                        lastPermissionsSummary = summary
+                        if (status.canPostNotifications) {
+                            DiagnosticsLogStore.info("Notifications", "Статус разрешений: $summary")
+                        } else {
+                            DiagnosticsLogStore.warn("Notifications", "Статус разрешений: $summary")
+                        }
+                    }
+
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         val granted = ContextCompat.checkSelfPermission(
                             this@MainActivity,
                             Manifest.permission.POST_NOTIFICATIONS
                         ) == PackageManager.PERMISSION_GRANTED
                         if (!granted) {
-                            runCatching {
-                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            val hasRequested = appPermsPrefs.getBoolean(KEY_HAS_REQUESTED_POST_NOTIFICATIONS, false)
+                            val canShowRationale = ActivityCompat.shouldShowRequestPermissionRationale(
+                                this@MainActivity,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            )
+                            val isPermanentlyDenied = hasRequested && !canShowRationale
+                            if (isPermanentlyDenied) {
+                                DiagnosticsLogStore.warn(
+                                    "Notifications",
+                                    "POST_NOTIFICATIONS отклонено навсегда — требуется включить в настройках системы"
+                                )
+                                if (openSettingsIfPermanentlyDenied) {
+                                    openAppNotificationSettings()
+                                } else {
+                                    showNotificationSettingsSnackbar(
+                                        getString(R.string.calendar_notifications_denied)
+                                    )
+                                }
+                            } else {
+                                runCatching {
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }.onFailure { err ->
+                                    DiagnosticsLogStore.error(
+                                        "Notifications",
+                                        "Не удалось запросить POST_NOTIFICATIONS: ${err.javaClass.name}: ${err.localizedMessage}"
+                                    )
+                                }
                             }
+                            return
                         }
+                    }
+
+                    if (!status.notificationsEnabled) {
+                        if (openSettingsIfPermanentlyDenied) {
+                            openAppNotificationSettings()
+                        } else {
+                            showNotificationSettingsSnackbar(
+                                getString(R.string.diagnostics_notif_all_disabled_notice)
+                            )
+                        }
+                    }
+                }
+
+                // Обязательная проверка и запрос разрешения на уведомления при запуске приложения
+                LaunchedEffect(Unit) {
+                    ensureNotificationPermissionIfNeeded()
+                }
+
+                LaunchedEffect(pendingOpenCalendarFromIntent) {
+                    if (pendingOpenCalendarFromIntent) {
+                        pendingOpenCalendarFromIntent = false
+                        showSettings = false
+                        showDiagnostics = false
+                        showCalendar = true
+                        chatViewModel.loadRemindersForCalendar()
+                        DiagnosticsLogStore.info("Notifications", "Открыт календарь по нажатию на уведомление (onNewIntent)")
                     }
                 }
 
@@ -185,12 +287,12 @@ class MainActivity : ComponentActivity() {
                         snapshot = diagnosticsSnapshot,
                         onBack = { showDiagnostics = false },
                         onClearLogs = chatViewModel::clearDiagnosticsLogs,
-                        snackbarHostState = snackbarHostState
+                        snackbarHostState = snackbarHostState,
+                        onTestNotificationNow = chatViewModel::sendInstantTestNotification
                     )
                 } else if (showCalendar) {
                     RemindersCalendarScreen(
                         reminders = reminders,
-                        canScheduleExactAlarms = chatViewModel.canScheduleExactAlarms(),
                         userNotice = uiState.userNotice,
                         onNoticeShown = chatViewModel::consumeNotice,
                         onBack = { showCalendar = false },
@@ -231,7 +333,14 @@ class MainActivity : ComponentActivity() {
                             showDiagnostics = true
                         },
                         onNoticeShown = chatViewModel::consumeNotice,
-                        snackbarHostState = snackbarHostState
+                        snackbarHostState = snackbarHostState,
+                        onGetPermissionsStatus = chatViewModel::getReminderPermissionsStatus,
+                        onRequestNotificationPermission = {
+                            ensureNotificationPermissionIfNeeded(openSettingsIfPermanentlyDenied = true)
+                        },
+                        onOpenNotificationSettings = ::openAppNotificationSettings,
+                        onOpenExactAlarmSettings = ::openExactAlarmSettings,
+                        onOpenBatterySettings = ::openBatteryOptimizationSettings
                     )
                 } else {
                     ChatScreen(
@@ -250,6 +359,7 @@ class MainActivity : ComponentActivity() {
                         onCreateChat = chatViewModel::createNewChat,
                         onSelectChat = chatViewModel::selectChat,
                         onRenameChat = chatViewModel::renameChat,
+                        onPinChat = chatViewModel::setPinnedChat,
                         onDeleteChat = chatViewModel::deleteChat,
                         onSendMessage = chatViewModel::sendMessage,
                         onStopGeneration = chatViewModel::stopGeneration,
@@ -279,6 +389,7 @@ class MainActivity : ComponentActivity() {
                         chatTitle = uiState.activeChat?.title ?: "Текущий",
                         diaryState = uiState.diaryState,
                         diaryEnabled = uiState.activeDiaryEnabled,
+                        remindersEnabled = uiState.activeRemindersEnabled,
                         activeReadType = uiState.activeReadType,
                         activeRolePrompt = uiState.activeRolePrompt,
                         messagesSinceUpdate = uiState.messagesSinceDiaryUpdate,
@@ -286,6 +397,7 @@ class MainActivity : ComponentActivity() {
                         canRunModelUpdate = uiState.modelState is ModelState.Ready &&
                             uiState.messages.any { it.sender == Sender.USER || it.sender == Sender.ASSISTANT },
                         onChangeDiaryEnabled = chatViewModel::setChatDiaryEnabled,
+                        onChangeRemindersEnabled = chatViewModel::setChatRemindersEnabled,
                         onChangeReadType = chatViewModel::setChatDiaryReadType,
                         onChangeRolePrompt = chatViewModel::setChatRolePrompt,
                         onChangeAutoUpdateThreshold = chatViewModel::setAutoUpdateThreshold,
@@ -305,12 +417,94 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(ReminderScheduler.EXTRA_OPEN_CALENDAR, false)) {
+            pendingOpenCalendarFromIntent = true
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         val granted = chatViewModel.hasStoragePermission()
         if (lastStoragePermissionState != granted) {
             lastStoragePermissionState = granted
             chatViewModel.onStoragePermissionChanged()
+        }
+        val permStatus = chatViewModel.getReminderPermissionsStatus()
+        val summary = permStatus.formatCompactSummary()
+        if (lastPermissionsSummary != summary) {
+            lastPermissionsSummary = summary
+            if (permStatus.canPostNotifications) {
+                DiagnosticsLogStore.info("Notifications", "Статус разрешений (onResume): $summary")
+            } else {
+                DiagnosticsLogStore.warn("Notifications", "Статус разрешений (onResume): $summary")
+            }
+        }
+    }
+
+    private fun openAppNotificationSettings() {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            }
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+        }
+        try {
+            startActivity(intent)
+        } catch (_: Exception) {
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                )
+            }
+        }
+    }
+
+    private fun openExactAlarmSettings() {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Intent(
+                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                Uri.parse("package:$packageName")
+            )
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+        }
+        runCatching { startActivity(intent) }.onFailure {
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                )
+            }
+        }
+    }
+
+    private fun openBatteryOptimizationSettings() {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+        }
+        runCatching { startActivity(intent) }.onFailure {
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                )
+            }
         }
     }
 
@@ -350,6 +544,8 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val APP_PERMS_PREFS = "app_permissions_prefs"
+        private const val KEY_HAS_REQUESTED_POST_NOTIFICATIONS = "has_requested_post_notifications"
         private val DOCUMENT_MIME_TYPES = arrayOf(
             "text/plain",
             "text/csv",

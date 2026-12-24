@@ -85,9 +85,12 @@ object DiaryCodec {
     fun monthIso(): String =
         SimpleDateFormat("yyyy-MM", Locale.US).format(Date())
 
+    private val tokenSeparatorRegex = Regex("""[^\p{L}\p{N}_+-]+""")
+    private val whitespaceRegex = Regex("""\s+""")
+
     fun tokenize(text: String): List<String> {
         return text.lowercase()
-            .replace(Regex("""[^\p{L}\p{N}_+-]+"""), " ")
+            .replace(tokenSeparatorRegex, " ")
             .split(' ')
             .asSequence()
             .map { it.trim() }
@@ -123,7 +126,7 @@ object DiaryCodec {
 
                 val metaMatch = metaRegex.matchEntire(trimmed)
                 if (metaMatch != null) {
-                    metaMatch.groupValues[1].split(Regex("""\s+""")).forEach { token ->
+                    metaMatch.groupValues[1].split(whitespaceRegex).forEach { token ->
                         val kv = token.split("=", limit = 2)
                         if (kv.size == 2) {
                             when (kv[0]) {

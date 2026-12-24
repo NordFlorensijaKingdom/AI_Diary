@@ -219,10 +219,12 @@ object DiaryManifest {
         return sb.toString().trimEnd()
     }
 
+    private val nonSlugCharRegex = Regex("""[^a-z0-9_]+""")
+
     fun sanitizeTopicSlug(rawTopic: String): String {
         val translit = transliterateCyrillic(rawTopic.lowercase().trim())
         val cleaned = translit
-            .replace(Regex("""[^a-z0-9_]+"""), "_")
+            .replace(nonSlugCharRegex, "_")
             .trim('_')
             .take(28)
         return cleaned.ifEmpty { "general" }

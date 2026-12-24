@@ -64,8 +64,17 @@ class DiaryIndexer(
                     validClusterIds = validIds
                 )
             }
-        } else if (bm25File.exists() && manifest.entries.isEmpty()) {
-            storageManager.deleteFileLocked(bm25File)
+        } else if (bm25File.exists()) {
+            if (forceFullBm25 && manifest.entries.isNotEmpty()) {
+                val allLoaded = if (changedClusters.size == manifest.entries.size) {
+                    changedClusters
+                } else {
+                    storageManager.hydrateAllClusters(diaryDir, type, manifest)
+                }
+                DiaryCodec.writeInvertedIndex(bm25File, allLoaded)
+            } else {
+                storageManager.deleteFileLocked(bm25File)
+            }
         }
         return totalIndexSizeBytes(diaryDir)
     }

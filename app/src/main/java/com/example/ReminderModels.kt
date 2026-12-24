@@ -203,6 +203,26 @@ object ReminderTimeUtils {
                 .withSecond(0).withNano(0)
             val anchorDay = origin.dayOfMonth
             var candidate = origin
+            if (candidate.atZone(zoneId).toInstant().toEpochMilli() <= afterMillis) {
+                val afterDate = Instant.ofEpochMilli(afterMillis).atZone(zoneId).toLocalDate()
+                val daysDiff = ChronoUnit.DAYS.between(origin.toLocalDate(), afterDate)
+                when (recurrence) {
+                    RecurrenceRule.DAILY, RecurrenceRule.CUSTOM_DAYS -> {
+                        if (daysDiff > safeInterval) {
+                            val jumps = (daysDiff / safeInterval) - 1L
+                            candidate = origin.plusDays(jumps * safeInterval)
+                        }
+                    }
+                    RecurrenceRule.WEEKLY -> {
+                        val stepDays = safeInterval * 7L
+                        if (daysDiff > stepDays) {
+                            val jumps = (daysDiff / stepDays) - 1L
+                            candidate = origin.plusWeeks(jumps * safeInterval)
+                        }
+                    }
+                    else -> Unit
+                }
+            }
             var step = 1L
             var guard = 0
             while (candidate.atZone(zoneId).toInstant().toEpochMilli() <= afterMillis && guard < 10_000) {
@@ -533,6 +553,29 @@ object ReminderTimeUtils {
         val candidate = Calendar.getInstance(timeZone).apply { timeInMillis = baseMillis }
         candidate.set(Calendar.SECOND, 0)
         candidate.set(Calendar.MILLISECOND, 0)
+
+        if (candidate.timeInMillis <= afterMillis) {
+            val approxDiffMs = afterMillis - candidate.timeInMillis
+            when (recurrence) {
+                RecurrenceRule.DAILY, RecurrenceRule.CUSTOM_DAYS -> {
+                    val stepMs = safeInterval.toLong() * 86_400_000L
+                    val jumps = (approxDiffMs / stepMs) - 1L
+                    if (jumps > 0L) {
+                        val safeDays = (jumps * safeInterval.toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                        candidate.add(Calendar.DAY_OF_YEAR, safeDays)
+                    }
+                }
+                RecurrenceRule.WEEKLY -> {
+                    val stepMs = safeInterval.toLong() * 7L * 86_400_000L
+                    val jumps = (approxDiffMs / stepMs) - 1L
+                    if (jumps > 0L) {
+                        val safeWeeks = (jumps * safeInterval.toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                        candidate.add(Calendar.WEEK_OF_YEAR, safeWeeks)
+                    }
+                }
+                else -> Unit
+            }
+        }
 
         var step = 1
         var guard = 0

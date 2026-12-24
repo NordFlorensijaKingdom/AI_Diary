@@ -241,7 +241,7 @@ private fun MarkdownCodeBlock(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = language.ifBlank { "code" },
+                    text = language.ifBlank { "код" },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

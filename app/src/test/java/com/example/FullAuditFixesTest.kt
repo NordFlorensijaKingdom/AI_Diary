@@ -5,12 +5,16 @@ import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import java.util.Calendar
+import java.util.TimeZone
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -263,4 +267,288 @@ class FullAuditFixesTest {
         assertEquals(null, buf.takeIfDue(force = false))
         assertEquals("Привет мир", buf.takeIfDue(force = true)?.rawText)
     }
+
+    @Test
+    fun `reminderRepository findByIdOrTitle matches 8-char id prefix and guards short titles`() = runBlocking {
+        val dir = java.nio.file.Files.createTempDirectory("rem_find_test_").toFile()
+        try {
+            val repo = ReminderRepository(dir)
+            val fullId = "abcdef12-3456-7890-abcd-ef1234567890"
+            repo.add(
+                ReminderItem(
+                    id = fullId,
+                    title = "Сдать отчёт",
+                    triggerAtMillis = 1_800_000_000_000L,
+                    isEnabled = true
+                )
+            )
+            repo.add(
+                ReminderItem(
+                    id = "short-title-id",
+                    title = "ок",
+                    triggerAtMillis = 1_800_000_000_000L,
+                    isEnabled = true
+                )
+            )
+
+            // 8-char prefix (same as formatForPrompt id.take(8)) resolves the reminder
+            val byPrefix = repo.findByIdOrTitle(id = fullId.take(8).uppercase(), titleQuery = null)
+            assertEquals(fullId, byPrefix?.id)
+
+            // Short title "ок" must NOT accidentally reverse-match "купить молоко"
+            val falsePositive = repo.findByIdOrTitle(id = null, titleQuery = "купить молоко")
+            assertEquals(null, falsePositive)
+
+            // Long enough title (>= 3 chars) still matches via reverse containment
+            val matched = repo.findByIdOrTitle(id = null, titleQuery = "пожалуйста сдать отчёт завтра")
+            assertEquals(fullId, matched?.id)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `reminderActionParser preserves apostrophes with trailing comma and handles delete without datetime`() = runBlocking {
+        val dir = java.nio.file.Files.createTempDirectory("rem_parser_audit_").toFile()
+        try {
+            val repo = ReminderRepository(dir)
+            val utc = java.util.TimeZone.getTimeZone("UTC")
+            val now = java.util.Calendar.getInstance(utc).apply {
+                clear()
+                set(2026, java.util.Calendar.DECEMBER, 24, 10, 0, 0)
+            }.timeInMillis
+
+            val createWithApostropheAndTrailingComma = """
+                Готово!
+                ```json
+                {"action":"create","datetime":"2026-12-25T15:00","title":"Mom's birthday","note":"Don't forget cake",}
+                ```
+            """.trimIndent()
+            val createRes = ReminderActionParser.applyFromRawResponse(
+                rawResponseText = createWithApostropheAndTrailingComma,
+                sourceChatId = "c1",
+                repository = repo,
+                nowMillis = now,
+                timeZone = utc
+            )
+            assertEquals(1, createRes.appliedCount)
+            val created = repo.getAll().single()
+            assertEquals("Mom's birthday", created.title)
+            assertEquals("Don't forget cake", created.note)
+
+            // Bare fallback delete JSON without datetime (using target field)
+            val bareDelete = """Удалил напоминание {"action":"delete","target":"Mom's birthday"}"""
+            val deleteRes = ReminderActionParser.applyFromRawResponse(
+                rawResponseText = bareDelete,
+                sourceChatId = "c1",
+                repository = repo,
+                nowMillis = now,
+                timeZone = utc
+            )
+            assertEquals(1, deleteRes.appliedCount)
+            assertTrue(repo.getAll().isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `reminderReceiver does not reschedule disabled recurring reminder on stale broadcast`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = ReminderRepository.getInstance(context)
+        val id = "stale_recurring_${System.nanoTime()}"
+        val originalTrigger = System.currentTimeMillis() - 60_000L
+        val item = ReminderItem(
+            id = id,
+            title = "Ежедневная зарядка",
+            triggerAtMillis = originalTrigger,
+            recurrence = RecurrenceRule.DAILY,
+            isEnabled = false
+        )
+        repo.add(item)
+        try {
+            val receiver = ReminderReceiver()
+            val intent = android.content.Intent(context, ReminderReceiver::class.java).apply {
+                action = ReminderScheduler.ACTION_FIRE_REMINDER
+                putExtra(ReminderScheduler.EXTRA_REMINDER_ID, id)
+                putExtra(ReminderScheduler.EXTRA_SCHEDULED_AT_MILLIS, originalTrigger)
+            }
+            receiver.onReceive(context, intent)
+            kotlinx.coroutines.delay(250L)
+
+            val after = repo.getById(id)
+            assertFalse("Disabled recurring reminder must stay disabled", after?.isEnabled ?: true)
+            assertEquals("Trigger time must not advance for disabled reminder", originalTrigger, after?.triggerAtMillis)
+        } finally {
+            repo.delete(id)
+        }
+    }
+
+    @Test
+    fun `clusterStorageManager buildManifestEntry preserves updatedAtMillis date`() {
+        val mgr = ClusterStorageManager()
+        val oldDateMillis = java.util.Calendar.getInstance(java.util.TimeZone.getDefault()).apply {
+            clear()
+            set(2024, java.util.Calendar.MARCH, 15, 12, 0, 0)
+        }.timeInMillis
+        val cluster = DiaryCluster(
+            id = "C01",
+            title = "Архивная тема",
+            lines = listOf("Факт из 2024 года"),
+            updatedAtMillis = oldDateMillis
+        )
+        val entry = mgr.buildManifestEntry(cluster, "shards/shard_001.txt")
+        assertEquals("2024-03-15", entry.updatedAtIso)
+        assertEquals(oldDateMillis, entry.updatedAtMillis)
+    }
+
+    @Test
+    fun `chatStore persists remindersEnabled and defaults true for legacy index`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val filesDir = context.filesDir
+        val indexFile = File(filesDir, "chats_index.json")
+        val backupFile = File(filesDir, "chats_index.json.bak")
+        val diaryStorage = DiaryStorage(context)
+        val chatStore = ChatStore(context, diaryStorage)
+
+        // Legacy index without remindersEnabled field -> defaults to true
+        indexFile.writeText(
+            """
+            {
+              "pinnedChatId": "legacy-1",
+              "chats": [
+                {
+                  "id": "legacy-1",
+                  "title": "Старый чат",
+                  "createdAtMillis": 1700000000000,
+                  "updatedAtMillis": 1700000000000
+                }
+              ]
+            }
+            """.trimIndent(),
+            Charsets.UTF_8
+        )
+        backupFile.delete()
+        val loadedLegacy = chatStore.loadOrInitIndex("Основной")
+        assertTrue(loadedLegacy.chats.first { it.id == "legacy-1" }.remindersEnabled)
+
+        // Disable remindersEnabled -> persisted across reload
+        chatStore.updateChatDiarySettings(chatId = "legacy-1", remindersEnabled = false)
+        val reloaded = chatStore.loadOrInitIndex("Основной")
+        assertFalse(reloaded.chats.first { it.id == "legacy-1" }.remindersEnabled)
+
+        // Re-enable -> persisted across reload
+        chatStore.updateChatDiarySettings(chatId = "legacy-1", remindersEnabled = true)
+        val reloadedAgain = chatStore.loadOrInitIndex("Основной")
+        assertTrue(reloadedAgain.chats.first { it.id == "legacy-1" }.remindersEnabled)
+    }
+
+    @Test
+    fun `reminderActionParser treats json null fields as absent instead of literal null`() {
+        val parsed = ReminderActionParser.parsePayload(
+            """{"action":"UPDATE","id":null,"matchTitle":null,"target":null,"title":null,"datetime":null,"note":null}"""
+        )
+        assertNull(parsed.errorReason)
+        val cmd = parsed.command
+        assertNotNull(cmd)
+        assertEquals(ReminderActionType.UPDATE, cmd!!.action)
+        assertNull(cmd.id)
+        assertNull(cmd.matchTitle)
+        assertNull(cmd.title)
+        assertNull(cmd.datetimeRaw)
+        assertNull(cmd.note)
+    }
+
+    @Test
+    fun `memoryOpsParser handles json null fields and ignores prose brackets before object`() {
+        val raw = """
+            Смотрите пункт [1] ниже:
+            {"ops":[{"op":"NEW","title":null,"date_period":null,"tags":["работа",null,""],"facts":["План утверждён"]}]}
+        """.trimIndent()
+        val payload = MemoryOpsJsonParser.parse(raw).getOrThrow()
+        assertEquals(1, payload.ops.size)
+        val op = payload.ops.first()
+        assertNull(op.title)
+        assertNull(op.datePeriod)
+        assertEquals(listOf("работа"), op.tags)
+        assertEquals(listOf("План утверждён"), op.facts)
+    }
+
+    @Test
+    fun `computeNextTriggerMillis fast forwards daily and weekly beyond ten thousand days`() {
+        val tz = TimeZone.getTimeZone("UTC")
+        val base = Calendar.getInstance(tz).apply {
+            set(1990, Calendar.JANUARY, 1, 9, 30, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val now = Calendar.getInstance(tz).apply {
+            set(2026, Calendar.DECEMBER, 24, 12, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+
+        val nextDaily = ReminderTimeUtils.computeNextTriggerMillis(
+            baseMillis = base,
+            recurrence = RecurrenceRule.DAILY,
+            intervalValue = 1,
+            afterMillis = now,
+            timeZone = tz
+        )
+        assertNotNull("Expected non-null DAILY trigger after >13,000 days", nextDaily)
+        assertTrue(nextDaily!! > now)
+
+        val nextWeekly = ReminderTimeUtils.computeNextTriggerMillis(
+            baseMillis = base,
+            recurrence = RecurrenceRule.WEEKLY,
+            intervalValue = 1,
+            afterMillis = now,
+            timeZone = tz
+        )
+        assertNotNull("Expected non-null WEEKLY trigger after >13,000 days", nextWeekly)
+        assertTrue(nextWeekly!! > now)
+    }
+
+    @Test
+    fun `diaryIndexer deletes stale bm25 when fast mode drops below three clusters`() {
+        val dir = java.nio.file.Files.createTempDirectory("diary_indexer_two_entries_").toFile()
+        try {
+            val mgr = ClusterStorageManager()
+            val indexer = mgr.indexer
+            val bm25 = mgr.bm25IndexFile(dir)
+            bm25.writeText("{\"stale\":true}", Charsets.UTF_8)
+
+            val twoEntryManifest = DiaryManifestData(
+                version = 3,
+                mode = DiaryType.FAST,
+                processedMessages = 6,
+                updatedAtIso = "2026-12-24",
+                entries = listOf(
+                    ManifestClusterEntry("C01", "memory_diary.txt", "work", "Тема 1", emptyList(), emptyList(), 32, ClusterTier.HOT, 1L, "2026-12-24", 1),
+                    ManifestClusterEntry("C02", "memory_diary.txt", "life", "Тема 2", emptyList(), emptyList(), 32, ClusterTier.HOT, 2L, "2026-12-24", 1)
+                )
+            )
+            indexer.writeAllIndexArtifacts(
+                diaryDir = dir,
+                type = DiaryType.FAST,
+                manifest = twoEntryManifest,
+                changedClusters = emptyList(),
+                dirtyClusterIds = emptySet(),
+                forceFullBm25 = false
+            )
+            assertFalse("Stale index.json must be deleted when entries drop below 3 in FAST mode", bm25.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `contextDeduplicator does not drop longer word based on 3-char stem match`() {
+        val memory = "[C01] Разработка\n- Кодирование данных работает"
+        val recent = listOf(ChatMessage(sender = Sender.USER, text = "Код данных работает"))
+        val result = ContextDeduplicator.deduplicate(memory, recent)
+        assertTrue(
+            "Expected line with 'Кодирование' not to be dropped by 3-char stem 'код': ${result.text}",
+            result.text.contains("Кодирование")
+        )
+    }
 }
+

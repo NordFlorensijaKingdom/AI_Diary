@@ -293,7 +293,7 @@ object ContextDeduplicator {
             for (valSeg in valueSegments) {
                 val valLemmas = extractContentLemmas(valSeg)
                 val valCovered = valLemmas.isEmpty() || valLemmas.all { l ->
-                    l in tail.lemmas || (l.length >= 4 && tail.lemmas.any { tl -> tl.startsWith(l) || l.startsWith(tl) })
+                    l in tail.lemmas || (l.length >= 4 && tail.lemmas.any { tl -> tl.startsWith(l) || (tl.length >= 4 && l.startsWith(tl)) })
                 }
                 if (!valCovered) return false
             }
@@ -304,7 +304,7 @@ object ContextDeduplicator {
         if (lineLemmas.isEmpty()) return false
 
         val coveredCount = lineLemmas.count { l ->
-            l in tail.lemmas || (l.length >= 4 && tail.lemmas.any { tl -> tl.startsWith(l) || l.startsWith(tl) })
+            l in tail.lemmas || (l.length >= 4 && tail.lemmas.any { tl -> tl.startsWith(l) || (tl.length >= 4 && l.startsWith(tl)) })
         }
         return coveredCount == lineLemmas.size
     }
@@ -534,6 +534,9 @@ object PromptBudgetAllocator {
             } else {
                 hi = mid - 1
             }
+        }
+        if (lo > 0 && lo < text.length && Character.isLowSurrogate(text[lo])) {
+            lo -= 1
         }
         return if (lo > 0) text.substring(0, lo).trimEnd() else ""
     }

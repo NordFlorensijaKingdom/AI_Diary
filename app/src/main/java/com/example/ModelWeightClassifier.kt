@@ -13,8 +13,8 @@ enum class ModelWeightTier(val label: String) {
  * Короткая метка роли модели в списке выбора: самая лёгкая — Fast, самая тяжёлая — Smart.
  */
 enum class ModelRoleBadge(val label: String) {
-    FAST("Fast"),
-    SMART("Smart")
+    FAST("Быстрая"),
+    SMART("Умная")
 }
 
 /**

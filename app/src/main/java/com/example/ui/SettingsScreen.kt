@@ -41,6 +41,9 @@ import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material.icons.outlined.BatteryAlert
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.Schedule
@@ -66,9 +69,11 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -89,12 +94,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.ChatUiState
 import com.example.LlmBackendPreference
 import com.example.ModelRoleBadge
 import com.example.ModelState
 import com.example.ModelWeightClassifier
 import com.example.R
+import com.example.ReminderPermissionsStatus
 import com.example.StreamRenderMode
 import com.example.ThemeMode
 import com.example.TokenEstimator
@@ -122,10 +131,29 @@ fun SettingsScreen(
     onChangeShowCompactMetrics: (Boolean) -> Unit,
     onOpenDiagnostics: () -> Unit,
     onNoticeShown: () -> Unit,
-    snackbarHostState: SnackbarHostState
+    snackbarHostState: SnackbarHostState,
+    onGetPermissionsStatus: (() -> ReminderPermissionsStatus)? = null,
+    onRequestNotificationPermission: (() -> Unit)? = null,
+    onOpenNotificationSettings: (() -> Unit)? = null,
+    onOpenExactAlarmSettings: (() -> Unit)? = null,
+    onOpenBatterySettings: (() -> Unit)? = null
 ) {
     BackHandler(onBack = onBack)
     var showAdvancedAppearance by rememberSaveable { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var permissionsStatus by remember(onGetPermissionsStatus) {
+        mutableStateOf(onGetPermissionsStatus?.invoke())
+    }
+
+    DisposableEffect(lifecycleOwner, onGetPermissionsStatus) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && onGetPermissionsStatus != null) {
+                permissionsStatus = onGetPermissionsStatus()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(uiState.userNotice) {
         val notice = uiState.userNotice
@@ -493,12 +521,12 @@ fun SettingsScreen(
                                         text = if (uiState.activeBackendIsFallback) {
                                             stringResource(
                                                 R.string.settings_backend_active_fallback,
-                                                uiState.activeBackendName
+                                                LlmBackendPreference.toUiLabel(uiState.activeBackendName)
                                             )
                                         } else {
                                             stringResource(
                                                 R.string.settings_backend_active_label,
-                                                uiState.activeBackendName
+                                                LlmBackendPreference.toUiLabel(uiState.activeBackendName)
                                             )
                                         },
                                         style = MaterialTheme.typography.labelSmall,
@@ -533,7 +561,7 @@ fun SettingsScreen(
                                     enabled = uiState.modelState !is ModelState.Loading && !uiState.isGenerating,
                                     label = {
                                         Text(
-                                            text = option.label,
+                                            text = option.uiLabel,
                                             maxLines = 1,
                                             softWrap = false
                                         )
@@ -579,7 +607,7 @@ fun SettingsScreen(
                             ) {
                                 Text(
                                     text = if (hasCtxFallback) {
-                                        "${uiState.activeMaxNumTokens} (откат ← ${uiState.requestedMaxNumTokens})"
+                                        "${uiState.activeMaxNumTokens} (вместо ${uiState.requestedMaxNumTokens})"
                                     } else {
                                         "Активно: ${uiState.activeMaxNumTokens}"
                                     },
@@ -742,7 +770,7 @@ fun SettingsScreen(
                                     .testTag("settings_context_fallback_reason")
                             ) {
                                 Text(
-                                    text = "contextFallbackReason: ${uiState.contextFallbackReason}",
+                                    text = "Не удалось применить выбранный размер — используется ${uiState.activeMaxNumTokens}.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onErrorContainer,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
@@ -1016,7 +1044,7 @@ fun SettingsScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Refresh,
-                                        contentDescription = "Обновить список Download",
+                                        contentDescription = "Обновить список загрузок",
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(18.dp)
                                     )
@@ -1221,6 +1249,16 @@ fun SettingsScreen(
                     }
                 }
 
+                permissionsStatus?.let { status ->
+                    SettingsNotificationPermissionsCard(
+                        status = status,
+                        onRequestPermission = onRequestNotificationPermission,
+                        onOpenNotificationSettings = onOpenNotificationSettings,
+                        onOpenExactAlarmSettings = onOpenExactAlarmSettings,
+                        onOpenBatterySettings = onOpenBatterySettings
+                    )
+                }
+
                 // 4. Для разработчика
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
@@ -1349,5 +1387,151 @@ private fun formatModelFileSize(bytes: Long): String {
         String.format(java.util.Locale.US, "%.2f ГБ", mb / 1024.0)
     } else {
         String.format(java.util.Locale.US, "%.0f МБ", mb.coerceAtLeast(0.1))
+    }
+}
+
+@Composable
+private fun SettingsNotificationPermissionsCard(
+    status: ReminderPermissionsStatus,
+    onRequestPermission: (() -> Unit)?,
+    onOpenNotificationSettings: (() -> Unit)?,
+    onOpenExactAlarmSettings: (() -> Unit)?,
+    onOpenBatterySettings: (() -> Unit)?
+) {
+    val notificationsOk = status.postNotificationsGranted && status.notificationsEnabled && !status.channelBlocked
+    val allOk = notificationsOk && status.canScheduleExactAlarms && status.ignoringBatteryOptimizations
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        tonalElevation = 1.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("settings_notification_permissions_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = if (allOk) Icons.Outlined.CheckCircle else Icons.Outlined.NotificationsActive,
+                    contentDescription = null,
+                    tint = if (notificationsOk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.calendar_permissions_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = stringResource(R.string.settings_notif_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            SettingsPermissionRow(
+                label = stringResource(R.string.calendar_perm_notifications),
+                ok = notificationsOk,
+                actionLabel = stringResource(
+                    if (!status.postNotificationsGranted && onRequestPermission != null) {
+                        R.string.settings_notif_request_permission
+                    } else {
+                        R.string.calendar_perm_open_settings
+                    }
+                ),
+                buttonTag = "settings_perm_notifications_button",
+                onAction = {
+                    if (!status.postNotificationsGranted && onRequestPermission != null) {
+                        onRequestPermission()
+                    } else {
+                        onOpenNotificationSettings?.invoke()
+                    }
+                }
+            )
+            if (onOpenExactAlarmSettings != null) {
+                SettingsPermissionRow(
+                    label = stringResource(R.string.calendar_perm_exact_alarm),
+                    ok = status.canScheduleExactAlarms,
+                    actionLabel = stringResource(R.string.calendar_perm_open_settings),
+                    buttonTag = "settings_perm_exact_alarm_button",
+                    onAction = onOpenExactAlarmSettings
+                )
+            }
+            if (onOpenBatterySettings != null) {
+                SettingsPermissionRow(
+                    label = stringResource(R.string.calendar_perm_battery),
+                    ok = status.ignoringBatteryOptimizations,
+                    actionLabel = stringResource(R.string.calendar_perm_open_settings),
+                    buttonTag = "settings_perm_battery_button",
+                    onAction = onOpenBatterySettings
+                )
+            }
+
+            if (status.channelBlocked) {
+                Text(
+                    text = stringResource(R.string.calendar_perm_channel_blocked),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsPermissionRow(
+    label: String,
+    ok: Boolean,
+    actionLabel: String,
+    buttonTag: String,
+    onAction: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Icon(
+            imageVector = if (ok) Icons.Outlined.CheckCircle else Icons.Outlined.BatteryAlert,
+            contentDescription = null,
+            tint = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+            modifier = Modifier.size(18.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        TextButton(
+            onClick = onAction,
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .testTag(buttonTag)
+        ) {
+            Text(
+                text = if (ok) stringResource(R.string.calendar_perm_ok) else actionLabel,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }

@@ -14,7 +14,8 @@ data class ReminderApplyResult(
     val reminderTagFound: Boolean = false,
     val createdOrUpdatedItems: List<ReminderItem> = emptyList(),
     val summaryNotice: String? = null,
-    val skipReasons: List<String> = emptyList()
+    val skipReasons: List<String> = emptyList(),
+    val clampReasons: List<String> = emptyList()
 )
 
 /**
@@ -26,6 +27,10 @@ object ReminderActionParser {
 
     private const val DIAG_TAG = "ReminderActionParser"
     private const val DEFAULT_RAW_PREVIEW_MAX_CHARS = 240
+    const val PAST_TIME_GRACE_MILLIS = 90_000L
+    const val RELATIVE_TIME_TOLERANCE_MILLIS = 120_000L
+    private const val ONE_MINUTE_MILLIS = 60_000L
+    private const val ONE_HOUR_MILLIS = 3_600_000L
     private val codeFenceRegex = Regex("""^```(?:json)?\s*|\s*```$""", RegexOption.IGNORE_CASE)
     private val fencedBlockRegex = Regex("""```(?:json)?\s*([\s\S]*?)```""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val trailingCommaRegex = Regex(""",\s*([}\]])""")
@@ -37,6 +42,152 @@ object ReminderActionParser {
     private val secretRedactRegex = Regex(
         """(?i)(bearer\s+[a-z0-9._\-]{12,}|AIza[0-9A-Za-z\-_]{20,}|sk-[0-9A-Za-z\-_]{16,}|(?:api[_-]?key|token|secret)\s*[:=]\s*["']?[a-z0-9._\-]{12,}["']?)"""
     )
+
+    private const val RU_NUM_WORD = """\d+|одну|один|две|два|три|четыре|пять|шесть|семь|восемь|девять|десять|пятнадцать|двадцать|тридцать|сорок|полтора|пару|полчаса"""
+    private val ruCompoundRelRegex = Regex(
+        """(?<![а-яa-z0-9])через\s+($RU_NUM_WORD)?\s*час(?:а|ов|)?\s*(?:и\s+)?($RU_NUM_WORD)\s*мин(?:ут[ауы]?|)?(?![а-яa-z0-9])""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ruHalfHourRegex = Regex(
+        """(?<![а-яa-z0-9])через\s+пол\s*часа(?![а-яa-z0-9])""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ruHoursRelRegex = Regex(
+        """(?<![а-яa-z0-9])через\s+($RU_NUM_WORD)?\s*час(?:а|ов|)(?![а-яa-z0-9])""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ruMinutesRelRegex = Regex(
+        """(?<![а-яa-z0-9])через\s+($RU_NUM_WORD)?\s*мин(?:ут[ауы]?|)(?![а-яa-z0-9])""",
+        RegexOption.IGNORE_CASE
+    )
+    private val enCompoundRelRegex = Regex(
+        """\bin\s+(\d+|an?)\s*(?:hours?|hrs?|h)\s*(?:and\s+)?(\d+)\s*(?:minutes?|mins?|m)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val enHalfHourRegex = Regex(
+        """\bin\s+half\s+an?\s+hour\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val enHoursRelRegex = Regex(
+        """\bin\s+(\d+|an?)\s*(?:hours?|hrs?|h)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val enMinutesRelRegex = Regex(
+        """\bin\s+(\d+|an?)\s*(?:minutes?|mins?|m)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    data class RelativeOffset(
+        val offsetMillis: Long,
+        val rawPhrase: String
+    ) {
+        fun computeTargetMillis(nowMillis: Long): Long {
+            val rawTarget = nowMillis + offsetMillis
+            val rounded = ((rawTarget + 30_000L) / ONE_MINUTE_MILLIS) * ONE_MINUTE_MILLIS
+            return if (rounded <= nowMillis) {
+                ((nowMillis / ONE_MINUTE_MILLIS) + 1L) * ONE_MINUTE_MILLIS
+            } else {
+                rounded
+            }
+        }
+    }
+
+    private fun parseRuOrEnCount(token: String?): Double? {
+        val norm = token?.trim()?.lowercase()?.replace('ё', 'е').orEmpty()
+        if (norm.isEmpty()) return 1.0
+        norm.toIntOrNull()?.let { return it.toDouble() }
+        return when (norm) {
+            "a", "an", "один", "одну" -> 1.0
+            "два", "две", "пару" -> 2.0
+            "три" -> 3.0
+            "четыре" -> 4.0
+            "пять" -> 5.0
+            "шесть" -> 6.0
+            "семь" -> 7.0
+            "восемь" -> 8.0
+            "девять" -> 9.0
+            "десять" -> 10.0
+            "пятнадцать" -> 15.0
+            "двадцать" -> 20.0
+            "тридцать" -> 30.0
+            "сорок" -> 40.0
+            "полтора" -> 1.5
+            "полчаса" -> 0.5
+            else -> null
+        }
+    }
+
+    /**
+     * Извлекает явное относительное время («через N минут», «через N часов», «через полчаса», «через 1 час 20 минут»)
+     * из текста запроса пользователя. Возвращает null, если относительного сдвига нет.
+     */
+    fun extractRelativeOffset(userQuery: String?): RelativeOffset? {
+        val normalized = userQuery?.trim()?.lowercase()?.replace('ё', 'е').orEmpty()
+        if (normalized.isEmpty()) return null
+
+        ruCompoundRelRegex.find(normalized)?.let { m ->
+            val hours = parseRuOrEnCount(m.groupValues[1]) ?: return@let
+            val mins = parseRuOrEnCount(m.groupValues[2]) ?: return@let
+            val totalMs = ((hours * 60.0 + mins) * ONE_MINUTE_MILLIS).toLong()
+            if (totalMs >= ONE_MINUTE_MILLIS && totalMs <= 7L * 24L * ONE_HOUR_MILLIS) {
+                return RelativeOffset(offsetMillis = totalMs, rawPhrase = m.value.trim())
+            }
+        }
+        enCompoundRelRegex.find(normalized)?.let { m ->
+            val hours = parseRuOrEnCount(m.groupValues[1]) ?: return@let
+            val mins = parseRuOrEnCount(m.groupValues[2]) ?: return@let
+            val totalMs = ((hours * 60.0 + mins) * ONE_MINUTE_MILLIS).toLong()
+            if (totalMs >= ONE_MINUTE_MILLIS && totalMs <= 7L * 24L * ONE_HOUR_MILLIS) {
+                return RelativeOffset(offsetMillis = totalMs, rawPhrase = m.value.trim())
+            }
+        }
+        ruHalfHourRegex.find(normalized)?.let { m ->
+            return RelativeOffset(offsetMillis = 30L * ONE_MINUTE_MILLIS, rawPhrase = m.value.trim())
+        }
+        enHalfHourRegex.find(normalized)?.let { m ->
+            return RelativeOffset(offsetMillis = 30L * ONE_MINUTE_MILLIS, rawPhrase = m.value.trim())
+        }
+        ruHoursRelRegex.find(normalized)?.let { m ->
+            val hours = parseRuOrEnCount(m.groupValues[1]) ?: return@let
+            val totalMs = (hours * ONE_HOUR_MILLIS).toLong()
+            if (totalMs >= ONE_MINUTE_MILLIS && totalMs <= 7L * 24L * ONE_HOUR_MILLIS) {
+                return RelativeOffset(offsetMillis = totalMs, rawPhrase = m.value.trim())
+            }
+        }
+        ruMinutesRelRegex.find(normalized)?.let { m ->
+            val mins = parseRuOrEnCount(m.groupValues[1]) ?: return@let
+            val totalMs = (mins * ONE_MINUTE_MILLIS).toLong()
+            if (totalMs >= ONE_MINUTE_MILLIS && totalMs <= 7L * 24L * ONE_HOUR_MILLIS) {
+                return RelativeOffset(offsetMillis = totalMs, rawPhrase = m.value.trim())
+            }
+        }
+        enHoursRelRegex.find(normalized)?.let { m ->
+            val hours = parseRuOrEnCount(m.groupValues[1]) ?: return@let
+            val totalMs = (hours * ONE_HOUR_MILLIS).toLong()
+            if (totalMs >= ONE_MINUTE_MILLIS && totalMs <= 7L * 24L * ONE_HOUR_MILLIS) {
+                return RelativeOffset(offsetMillis = totalMs, rawPhrase = m.value.trim())
+            }
+        }
+        enMinutesRelRegex.find(normalized)?.let { m ->
+            val mins = parseRuOrEnCount(m.groupValues[1]) ?: return@let
+            val totalMs = (mins * ONE_MINUTE_MILLIS).toLong()
+            if (totalMs >= ONE_MINUTE_MILLIS && totalMs <= 7L * 24L * ONE_HOUR_MILLIS) {
+                return RelativeOffset(offsetMillis = totalMs, rawPhrase = m.value.trim())
+            }
+        }
+        return null
+    }
+
+    fun buildExplicitTargetHint(
+        userQuery: String?,
+        nowMillis: Long,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): String? {
+        val rel = extractRelativeOffset(userQuery) ?: return null
+        val targetLocal = ReminderTimeUtils.formatIsoLocalDateTime(rel.computeTargetMillis(nowMillis), timeZone)
+        return "Для «${rel.rawPhrase}» точное вычисленное время срабатывания: $targetLocal — " +
+            "укажи СТРОГО $targetLocal в поле datetime и в своём ответе."
+    }
 
     private data class CandidatePayload(
         val body: String,
@@ -75,15 +226,26 @@ object ReminderActionParser {
         return "${sanitized.take(side)} …[+${omitted}ch]… ${sanitized.takeLast(side)}"
     }
 
+    private val targetFieldHintRegex = Regex("""["'](?:datetime|date|id|matchTitle|target|oldTitle|title)["']\s*:""", RegexOption.IGNORE_CASE)
+
     private fun isActionJsonObjectCandidate(text: String): Boolean {
         if (text.indexOf('{') < 0) return false
-        return actionFieldHintRegex.containsMatchIn(text) && datetimeFieldHintRegex.containsMatchIn(text)
+        return actionFieldHintRegex.containsMatchIn(text) &&
+            (datetimeFieldHintRegex.containsMatchIn(text) || targetFieldHintRegex.containsMatchIn(text))
     }
 
     internal fun extractFallbackJsonCandidates(rawResponseText: String): List<String> {
         if (rawResponseText.indexOf('{') < 0) return emptyList()
         if (!rawResponseText.contains("action", ignoreCase = true)) return emptyList()
-        if (!rawResponseText.contains("datetime", ignoreCase = true) && !rawResponseText.contains("date", ignoreCase = true)) {
+        val hasTargetHint = rawResponseText.contains("datetime", ignoreCase = true) ||
+            rawResponseText.contains("date", ignoreCase = true) ||
+            rawResponseText.contains("matchTitle", ignoreCase = true) ||
+            rawResponseText.contains("title", ignoreCase = true) ||
+            rawResponseText.contains("target", ignoreCase = true) ||
+            rawResponseText.contains("oldTitle", ignoreCase = true) ||
+            rawResponseText.contains("\"id\"", ignoreCase = true) ||
+            rawResponseText.contains("'id'", ignoreCase = true)
+        if (!hasTargetHint) {
             return emptyList()
         }
         val withoutThoughts = ResponseSanitizer.stripThoughtBlocks(rawResponseText)
@@ -147,23 +309,22 @@ object ReminderActionParser {
             }
 
         return try {
-            val action = ReminderActionType.fromId(obj.optString("action", ""))
-                ?: return ParsedReminderAction(errorReason = "bad_json: Неизвестное действие '${obj.optString("action")}'")
+            val actionRaw = obj.optNonNullString("action")
+            val action = ReminderActionType.fromId(actionRaw)
+                ?: return ParsedReminderAction(errorReason = "bad_json: Неизвестное действие '$actionRaw'")
 
-            val id = obj.optString("id", "").trim().ifEmpty { null }
-            val matchTitle = obj.optString("matchTitle", "")
-                .ifBlank { obj.optString("target", "") }
-                .ifBlank { obj.optString("oldTitle", "") }
-                .trim()
+            val id = obj.optNonNullString("id").ifEmpty { null }
+            val matchTitle = obj.optNonNullString("matchTitle")
+                .ifBlank { obj.optNonNullString("target") }
+                .ifBlank { obj.optNonNullString("oldTitle") }
                 .ifEmpty { null }
-            val datetimeRaw = obj.optString("datetime", "")
-                .ifBlank { obj.optString("date", "") }
-                .trim()
+            val datetimeRaw = obj.optNonNullString("datetime")
+                .ifBlank { obj.optNonNullString("date") }
                 .ifEmpty { null }
-            val title = obj.optString("title", "").trim().ifEmpty { null }
-            val note = if (obj.has("note") && !obj.isNull("note")) obj.optString("note", "").trim() else null
+            val title = obj.optNonNullString("title").ifEmpty { null }
+            val note = if (obj.has("note") && !obj.isNull("note")) obj.optNonNullString("note") else null
             val recurrence = if (obj.has("recurrence") && !obj.isNull("recurrence")) {
-                RecurrenceRule.fromId(obj.optString("recurrence", "ONCE"))
+                RecurrenceRule.fromId(obj.optNonNullString("recurrence").ifEmpty { "ONCE" })
             } else {
                 null
             }
@@ -198,6 +359,9 @@ object ReminderActionParser {
         }
     }
 
+    private fun JSONObject.optNonNullString(key: String): String =
+        if (has(key) && !isNull(key)) optString(key, "").trim() else ""
+
     internal fun normalizeFallbackJson(raw: String): String {
         var cleaned = raw.trim()
             .replace(codeFenceRegex, "")
@@ -213,6 +377,12 @@ object ReminderActionParser {
         val extracted = extractFirstBalancedJsonObject(cleaned)
         if (extracted != null) {
             cleaned = extracted
+        }
+
+        cleaned = trailingCommaRegex.replace(cleaned, "$1").trim()
+        // Сначала проверяем, валиден ли JSON после удаления висячих запятых (чтобы не испортить апострофы внутри "...")
+        if (runCatching { JSONObject(cleaned) }.isSuccess) {
+            return cleaned
         }
 
         // Если используются одинарные кавычки для ключей/значений — аккуратно переводим в двойные
@@ -276,8 +446,10 @@ object ReminderActionParser {
         onSchedule: (ReminderItem) -> Unit = {},
         onCancelSchedule: (String) -> Unit = {},
         nowMillis: Long = System.currentTimeMillis(),
-        timeZone: TimeZone = TimeZone.getDefault()
+        timeZone: TimeZone = TimeZone.getDefault(),
+        userQuery: String? = null
     ): ReminderApplyResult {
+        val relativeOffset = extractRelativeOffset(userQuery)
         val extraction = ResponseSanitizer.extractReminderActionDetails(rawResponseText)
         val candidates = if (extraction.tagFound) {
             extraction.completePayloads.map { CandidatePayload(it, isUnclosedTag = false) } +
@@ -306,6 +478,8 @@ object ReminderActionParser {
         val touched = mutableListOf<ReminderItem>()
         val notices = mutableListOf<String>()
         val skipReasons = mutableListOf<String>()
+        val clampReasons = mutableListOf<String>()
+        val nowLocalDiag = ReminderTimeUtils.formatIsoLocalDateTime(nowMillis, timeZone)
 
         for (candidate in candidates) {
             val parsed = parsePayload(candidate.body, isUnclosedTag = candidate.isUnclosedTag)
@@ -328,7 +502,24 @@ object ReminderActionParser {
                         DiagnosticsLogStore.warn(DIAG_TAG, reason)
                         continue
                     }
-                    val parsedTrigger = ReminderTimeUtils.parseLocalDateTime(cmd.datetimeRaw, timeZone)
+                    val rule = cmd.recurrence ?: RecurrenceRule.ONCE
+                    val interval = (cmd.intervalValue ?: 1).coerceAtLeast(1)
+                    val rawParsedTrigger = ReminderTimeUtils.parseLocalDateTime(cmd.datetimeRaw, timeZone)
+                    val parsedTrigger = if (rule == RecurrenceRule.ONCE && relativeOffset != null) {
+                        val expectedMillis = relativeOffset.computeTargetMillis(nowMillis)
+                        if (rawParsedTrigger == null || kotlin.math.abs(rawParsedTrigger - expectedMillis) > RELATIVE_TIME_TOLERANCE_MILLIS) {
+                            val origDiag = rawParsedTrigger?.let { ReminderTimeUtils.formatIsoLocalDateTime(it, timeZone) } ?: cmd.datetimeRaw.orEmpty()
+                            val correctedDiag = ReminderTimeUtils.formatIsoLocalDateTime(expectedMillis, timeZone)
+                            val corrNote = "relative_time_corrected: '$title' (offset='${relativeOffset.rawPhrase}' model=$origDiag -> corrected=$correctedDiag, nowLocal=$nowLocalDiag)"
+                            clampReasons.add(corrNote)
+                            DiagnosticsLogStore.warn(DIAG_TAG, corrNote)
+                            expectedMillis
+                        } else {
+                            rawParsedTrigger
+                        }
+                    } else {
+                        rawParsedTrigger
+                    }
                     if (parsedTrigger == null) {
                         val reason = "invalid_date: Пропущено создание '$title' — некорректная дата '${cmd.datetimeRaw}'"
                         skipped++
@@ -336,17 +527,25 @@ object ReminderActionParser {
                         DiagnosticsLogStore.warn(DIAG_TAG, reason)
                         continue
                     }
-                    val rule = cmd.recurrence ?: RecurrenceRule.ONCE
-                    val interval = (cmd.intervalValue ?: 1).coerceAtLeast(1)
                     val effectiveTrigger = if (rule == RecurrenceRule.ONCE) {
-                        if (parsedTrigger <= nowMillis) {
-                            val reason = "past_time: Пропущено одноразовое напоминание '$title' — дата '${cmd.datetimeRaw}' в прошлом"
+                        val resolution = resolveOnceTriggerMillis(parsedTrigger, nowMillis)
+                        if (resolution.triggerMillis == null) {
+                            val triggerLocalDiag = ReminderTimeUtils.formatIsoLocalDateTime(parsedTrigger, timeZone)
+                            val deltaSec = (parsedTrigger - nowMillis) / 1000L
+                            val reason = "past_time: Пропущено одноразовое напоминание '$title' — nowLocal=$nowLocalDiag triggerLocal=$triggerLocalDiag deltaSec=$deltaSec"
                             skipped++
                             skipReasons.add(reason)
                             DiagnosticsLogStore.warn(DIAG_TAG, reason)
                             continue
                         }
-                        parsedTrigger
+                        if (resolution.clamped) {
+                            val origLocal = ReminderTimeUtils.formatIsoLocalDateTime(parsedTrigger, timeZone)
+                            val clampedLocal = ReminderTimeUtils.formatIsoLocalDateTime(resolution.triggerMillis, timeZone)
+                            val clampNote = "past_time_clamped: '$title' ($origLocal -> $clampedLocal, nowLocal=$nowLocalDiag)"
+                            clampReasons.add(clampNote)
+                            DiagnosticsLogStore.info(DIAG_TAG, clampNote)
+                        }
+                        resolution.triggerMillis
                     } else {
                         ReminderTimeUtils.computeNextTriggerMillis(
                             baseMillis = parsedTrigger,
@@ -399,8 +598,23 @@ object ReminderActionParser {
                     }
                     val newRule = cmd.recurrence ?: existing.recurrence
                     val newInterval = (cmd.intervalValue ?: existing.intervalValue).coerceAtLeast(1)
-                    val newTrigger = if (!cmd.datetimeRaw.isNullOrBlank()) {
-                        val parsed = ReminderTimeUtils.parseLocalDateTime(cmd.datetimeRaw, timeZone)
+                    val newTrigger = if (!cmd.datetimeRaw.isNullOrBlank() || (newRule == RecurrenceRule.ONCE && relativeOffset != null)) {
+                        val rawParsed = ReminderTimeUtils.parseLocalDateTime(cmd.datetimeRaw, timeZone)
+                        val parsed = if (newRule == RecurrenceRule.ONCE && relativeOffset != null) {
+                            val expectedMillis = relativeOffset.computeTargetMillis(nowMillis)
+                            if (rawParsed == null || kotlin.math.abs(rawParsed - expectedMillis) > RELATIVE_TIME_TOLERANCE_MILLIS) {
+                                val origDiag = rawParsed?.let { ReminderTimeUtils.formatIsoLocalDateTime(it, timeZone) } ?: cmd.datetimeRaw.orEmpty()
+                                val correctedDiag = ReminderTimeUtils.formatIsoLocalDateTime(expectedMillis, timeZone)
+                                val corrNote = "relative_time_corrected: update '${existing.title}' (offset='${relativeOffset.rawPhrase}' model=$origDiag -> corrected=$correctedDiag, nowLocal=$nowLocalDiag)"
+                                clampReasons.add(corrNote)
+                                DiagnosticsLogStore.warn(DIAG_TAG, corrNote)
+                                expectedMillis
+                            } else {
+                                rawParsed
+                            }
+                        } else {
+                            rawParsed
+                        }
                         if (parsed == null) {
                             val reason = "invalid_date: Пропущено обновление '${existing.title}' — некорректная дата '${cmd.datetimeRaw}'"
                             skipped++
@@ -408,21 +622,41 @@ object ReminderActionParser {
                             DiagnosticsLogStore.warn(DIAG_TAG, reason)
                             continue
                         }
-                        if (newRule == RecurrenceRule.ONCE && parsed <= nowMillis) {
-                            val reason = "past_time: Пропущено обновление '${existing.title}' — дата '${cmd.datetimeRaw}' в прошлом"
-                            skipped++
-                            skipReasons.add(reason)
-                            DiagnosticsLogStore.warn(DIAG_TAG, reason)
-                            continue
-                        }
-                        if (newRule != RecurrenceRule.ONCE && parsed <= nowMillis) {
-                            ReminderTimeUtils.computeNextTriggerMillis(
+                        if (newRule == RecurrenceRule.ONCE) {
+                            val resolution = resolveOnceTriggerMillis(parsed, nowMillis)
+                            if (resolution.triggerMillis == null) {
+                                val triggerLocalDiag = ReminderTimeUtils.formatIsoLocalDateTime(parsed, timeZone)
+                                val deltaSec = (parsed - nowMillis) / 1000L
+                                val reason = "past_time: Пропущено обновление '${existing.title}' — nowLocal=$nowLocalDiag triggerLocal=$triggerLocalDiag deltaSec=$deltaSec"
+                                skipped++
+                                skipReasons.add(reason)
+                                DiagnosticsLogStore.warn(DIAG_TAG, reason)
+                                continue
+                            }
+                            if (resolution.clamped) {
+                                val origLocal = ReminderTimeUtils.formatIsoLocalDateTime(parsed, timeZone)
+                                val clampedLocal = ReminderTimeUtils.formatIsoLocalDateTime(resolution.triggerMillis, timeZone)
+                                val clampNote = "past_time_clamped: update '${existing.title}' ($origLocal -> $clampedLocal, nowLocal=$nowLocalDiag)"
+                                clampReasons.add(clampNote)
+                                DiagnosticsLogStore.info(DIAG_TAG, clampNote)
+                            }
+                            resolution.triggerMillis
+                        } else if (parsed <= nowMillis) {
+                            val nextRecurring = ReminderTimeUtils.computeNextTriggerMillis(
                                 baseMillis = parsed,
                                 recurrence = newRule,
                                 intervalValue = newInterval,
                                 afterMillis = nowMillis,
                                 timeZone = timeZone
-                            ) ?: parsed
+                            )
+                            if (nextRecurring == null) {
+                                val reason = "invalid_date: Не удалось вычислить следующее срабатывание для '${existing.title}'"
+                                skipped++
+                                skipReasons.add(reason)
+                                DiagnosticsLogStore.warn(DIAG_TAG, reason)
+                                continue
+                            }
+                            nextRecurring
                         } else {
                             parsed
                         }
@@ -483,7 +717,29 @@ object ReminderActionParser {
             reminderTagFound = blockFound,
             createdOrUpdatedItems = touched,
             summaryNotice = summary,
-            skipReasons = skipReasons
+            skipReasons = skipReasons,
+            clampReasons = clampReasons
         )
+    }
+
+    private data class OnceTriggerResolution(
+        val triggerMillis: Long?,
+        val clamped: Boolean
+    )
+
+    private fun resolveOnceTriggerMillis(
+        parsedTrigger: Long,
+        nowMillis: Long
+    ): OnceTriggerResolution {
+        if (parsedTrigger > nowMillis) {
+            return OnceTriggerResolution(triggerMillis = parsedTrigger, clamped = false)
+        }
+        val pastDeltaMs = nowMillis - parsedTrigger
+        return if (pastDeltaMs <= PAST_TIME_GRACE_MILLIS) {
+            val nextMinuteMillis = ((nowMillis / ONE_MINUTE_MILLIS) + 1L) * ONE_MINUTE_MILLIS
+            OnceTriggerResolution(triggerMillis = nextMinuteMillis, clamped = true)
+        } else {
+            OnceTriggerResolution(triggerMillis = null, clamped = false)
+        }
     }
 }

@@ -144,7 +144,8 @@ class ChatStore(context: Context, private val diaryStorage: DiaryStorage) {
         chatId: String,
         writeMode: DiaryWriteMode? = null,
         readType: DiaryType? = null,
-        diaryEnabled: Boolean? = null
+        diaryEnabled: Boolean? = null,
+        remindersEnabled: Boolean? = null
     ): ChatsIndex = withContext(Dispatchers.IO) {
         storeMutex.withLock {
             val current = readIndexInternal()
@@ -152,6 +153,7 @@ class ChatStore(context: Context, private val diaryStorage: DiaryStorage) {
                 if (session.id == chatId) {
                     session.copy(
                         diaryEnabled = diaryEnabled ?: session.diaryEnabled,
+                        remindersEnabled = remindersEnabled ?: session.remindersEnabled,
                         diaryWriteMode = writeMode ?: session.diaryWriteMode,
                         diaryReadType = readType ?: session.diaryReadType
                     )
@@ -392,6 +394,7 @@ class ChatStore(context: Context, private val diaryStorage: DiaryStorage) {
                             updatedAtMillis = obj.optLong("updatedAt", System.currentTimeMillis()),
                             messageCount = obj.optInt("messageCount", 0),
                             diaryEnabled = obj.optBoolean("diaryEnabled", true),
+                            remindersEnabled = obj.optBoolean("remindersEnabled", true),
                             diaryWriteMode = DiaryWriteMode.fromId(obj.optString("diaryWriteMode", "")),
                             diaryReadType = DiaryType.fromId(obj.optString("diaryReadType", "")),
                             systemRolePrompt = obj.optString("systemRolePrompt", "")
@@ -434,6 +437,7 @@ class ChatStore(context: Context, private val diaryStorage: DiaryStorage) {
                             put("updatedAt", session.updatedAtMillis)
                             put("messageCount", session.messageCount)
                             put("diaryEnabled", session.diaryEnabled)
+                            put("remindersEnabled", session.remindersEnabled)
                             put("diaryWriteMode", session.diaryWriteMode.id)
                             put("diaryReadType", session.diaryReadType.id)
                             put("systemRolePrompt", session.systemRolePrompt)

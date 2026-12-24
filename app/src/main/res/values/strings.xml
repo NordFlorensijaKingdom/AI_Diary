@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name">AI Diary</string>
     <string name="subtitle_no_model">Модель не подключена</string>
-    <string name="subtitle_loading_model">Инициализация LiteRT-LM…</string>
+    <string name="subtitle_loading_model">Загрузка модели…</string>
     <string name="subtitle_permission_needed">Нужен доступ к файлам</string>
     <string name="subtitle_ready">Готово к общению</string>
     <string name="subtitle_generating">Генерация ответа…</string>
@@ -22,6 +22,8 @@
     <string name="action_new_chat">Новый чат</string>
     <string name="action_settings">Настройки</string>
     <string name="action_rename_chat">Изменить название</string>
+    <string name="action_pin_chat">Закрепить чат</string>
+    <string name="action_chat_pinned">Закреплён</string>
     <string name="action_delete_chat">Удалить чат</string>
     <string name="action_delete">Удалить</string>
 
@@ -29,7 +31,7 @@
     <string name="input_placeholder_no_model">Подключите модель в настройках</string>
 
     <string name="empty_title">Новый чат готов</string>
-    <string name="empty_body">Подключите локальную модель .litertlm в настройках, чтобы начать общение. К каждому чату прикреплён отдельный дневник памяти.</string>
+    <string name="empty_body">Подключите локальную модель в настройках, чтобы начать общение. К каждому чату прикреплён отдельный дневник памяти.</string>
     <string name="empty_ready_title">Модель загружена</string>
     <string name="empty_ready_body">Напишите первое сообщение — каждые 6 сообщений нейросеть будет автоматически обновлять дневник этого чата.</string>
 
@@ -46,12 +48,12 @@
     <string name="settings_pinned_title">Закреплённый чат при запуске</string>
     <string name="settings_pinned_subtitle">Этот чат будет открываться первым при запуске приложения.</string>
     <string name="settings_model_title">Модели нейросети</string>
-    <string name="settings_model_subtitle">Выбранный файл .litertlm копируется в папку приложения для быстрого переключения и работы без внешних прав.</string>
+    <string name="settings_model_subtitle">Выбранный файл модели копируется в папку приложения для быстрого переключения и работы без внешних прав.</string>
     <string name="settings_model_active">Подключена</string>
     <string name="settings_model_missing">Не подключена</string>
 
     <string name="diary_title">Дневник памяти</string>
-    <string name="diary_subtitle">Индивидуальный diary.txt этого чата</string>
+    <string name="diary_subtitle">Личный дневник этого чата</string>
     <string name="diary_editor_placeholder">Здесь пока пусто. Дневник автоматически заполнится фактами после %1$d сообщений в этом чате.</string>
     <string name="diary_hint_auto">Автообновление запускается в фоне каждые %1$d сообщ. Дневник доступен только для чтения.</string>
     <string name="diary_saved_toast">Дневник чата сохранён</string>
@@ -63,8 +65,8 @@
     <string name="chat_pinned_toast">Закреплённый чат обновлён</string>
 
     <string name="model_direct_read_hint">Скопированные модели хранятся в папке приложения и доступны для быстрого выбора прямо в нижней части поля ввода.</string>
-    <string name="model_load_success">Модель LiteRT-LM готова</string>
-    <string name="model_wrong_extension">Рекомендуется выбрать файл с расширением .litertlm</string>
+    <string name="model_load_success">Модель готова</string>
+    <string name="model_wrong_extension">Выберите подходящий файл модели</string>
 
     <string name="cd_open_menu">Открыть боковое меню</string>
     <string name="cd_chat_options">Действия с чатом</string>
@@ -96,11 +98,11 @@
     <string name="settings_auto_update_title">Автообновление дневника</string>
     <string name="settings_auto_update_subtitle">Через сколько сообщений запускать фоновое патч-обновление памяти</string>
     <string name="cd_stop_generation">Прервать генерацию</string>
-    <string name="cd_attach_file">Прикрепить файл (txt, doc, docx, csv, xls, xlsx, odt)</string>
+    <string name="cd_attach_file">Прикрепить документ</string>
     <string name="generation_stopped_notice">Генерация остановлена</string>
     <string name="attachments_added_notice">Файлы прикреплены и готовы к отправке</string>
     <string name="composer_model_none">Выбрать модель</string>
-    <string name="composer_add_model">Добавить модель (.litertlm)</string>
+    <string name="composer_add_model">Добавить модель</string>
     <string name="cd_select_model_dropdown">Выбрать модель нейросети</string>
     <string name="installed_models_section_title">Модели в папке приложения</string>
     <string name="model_deleted_notice">Файл модели удалён из папки приложения</string>
@@ -109,47 +111,52 @@
     <string name="diary_disabled_subtitle">Память отключена для этого чата — модель отвечает без чтения и записи дневника</string>
     <string name="diary_disabled_toast">Ведение дневника отключено</string>
     <string name="diary_enabled_toast">Ведение дневника включено</string>
+    <string name="reminders_enabled_title">Создание напоминаний</string>
+    <string name="reminders_enabled_subtitle">Позволять нейросети создавать, менять и просматривать напоминания из этого чата</string>
+    <string name="reminders_disabled_subtitle">Отключено для этого чата — нейросеть не будет создавать и читать напоминания</string>
+    <string name="reminders_enabled_toast">Создание напоминаний включено</string>
+    <string name="reminders_disabled_toast">Создание напоминаний отключено</string>
     <string name="settings_auto_update_range_hint">Шаг изменения — 2 сообщения (от 2 до 100)</string>
 
-    <string name="diary_tab_files">Файлы</string>
+    <string name="diary_tab_files">Записи</string>
     <string name="diary_tab_settings">Настройки</string>
-    <string name="diary_action_verify">Проверить связи и индекс</string>
+    <string name="diary_action_verify">Проверить дневник</string>
     <string name="diary_action_export">Экспорт</string>
     <string name="diary_action_clear">Очистить</string>
-    <string name="diary_action_save_txt">Сохранить .txt</string>
+    <string name="diary_action_save_txt">Сохранить</string>
     <string name="diary_clear_confirm_title">Очистить дневник чата?</string>
-    <string name="diary_clear_confirm_body">Все файлы .txt, индекс и кластеры выбранного типа дневника для этого чата будут удалены. Сообщения чата останутся.</string>
-    <string name="diary_fallback_logged_toast">Ответ модели не распознан как JSON — записано в logs/fallback_tail.log</string>
-    <string name="diary_file_saved_toast">Файл дневника сохранён и индекс обновлён</string>
-    <string name="diary_integrity_ok_toast">Целостность подтверждена: %1$d класт., %2$d файл(ов)</string>
-    <string name="diary_integrity_repaired_toast">Проверка: битых ссылок %1$d, исправлено связей %2$d, нет файлов %3$d</string>
+    <string name="diary_clear_confirm_body">Все записи и темы выбранного дневника для этого чата будут удалены. Сообщения чата останутся.</string>
+    <string name="diary_fallback_logged_toast">Не удалось обновить дневник — попробуйте ещё раз позже</string>
+    <string name="diary_file_saved_toast">Запись дневника сохранена</string>
+    <string name="diary_integrity_ok_toast">Проверка завершена: %1$d тем, %2$d файл(ов)</string>
+    <string name="diary_integrity_repaired_toast">Проверка: неточных связей %1$d, исправлено %2$d, не хватает файлов %3$d</string>
     <string name="diary_cleared_toast">Дневник чата очищен</string>
     <string name="diary_exported_toast">Дневник экспортирован</string>
     <string name="diary_export_empty_toast">Дневник пуст — нечего экспортировать</string>
-    <string name="diary_action_reindex">Переиндексировать</string>
-    <string name="diary_reindexed_toast">Индекс пересобран: %1$d класт., %2$d шард., %3$d мс</string>
-    <string name="thinking_mode_label">thinking</string>
-    <string name="thinking_mode_simple_label">simple</string>
-    <string name="thinking_mode_simple_desc">Режим без размышлений</string>
-    <string name="thinking_mode_thinking_desc">Режим с размышлениями</string>
-    <string name="cd_toggle_thinking">Выбрать режим ответа simple или thinking для Gemma 4</string>
+    <string name="diary_action_reindex">Обновить список</string>
+    <string name="diary_reindexed_toast">Список обновлён: %1$d тем, %2$d файл(ов)</string>
+    <string name="thinking_mode_label">С размышлениями</string>
+    <string name="thinking_mode_simple_label">Обычный</string>
+    <string name="thinking_mode_simple_desc">Быстрый ответ без рассуждений</string>
+    <string name="thinking_mode_thinking_desc">Подробный ответ с рассуждениями</string>
+    <string name="cd_toggle_thinking">Выбрать режим ответа</string>
     <string name="thinking_spoiler_title">Размышления</string>
     <string name="thinking_spoiler_streaming_title">Размышляет…</string>
-    <string name="settings_backend_title">Вычислительный бэкенд</string>
-    <string name="settings_backend_subtitle">Выберите GPU, CPU или AUTO. При ошибке инициализации GPU выполняется безопасный откат на CPU.</string>
-    <string name="settings_backend_reloading">Перезагрузка модели на бэкенде %1$s…</string>
+    <string name="settings_backend_title">Режим работы</string>
+    <string name="settings_backend_subtitle">Авто, графика или процессор. Если графика недоступна, приложение безопасно переключится на процессор.</string>
+    <string name="settings_backend_reloading">Перезагрузка модели (%1$s)…</string>
     <string name="settings_backend_active_label">Активно: %1$s</string>
-    <string name="settings_backend_active_fallback">Активно: %1$s (fallback)</string>
-    <string name="settings_max_tokens_title">Контекст сессии (maxNumTokens)</string>
-    <string name="settings_max_tokens_subtitle">По умолчанию 4096. Увеличение до 6144 или 8192 даёт больше места для thinking и длинного контекста.</string>
-    <string name="settings_max_tokens_warning">Значения выше 4096 повышают расход памяти GPU и могут увеличивать TTFT. При ошибке инициализации произойдёт автоматический откат на 4096.</string>
-    <string name="settings_max_tokens_reloading">Перезагрузка модели (maxNumTokens=%1$d)…</string>
+    <string name="settings_backend_active_fallback">Активно: %1$s (резерв)</string>
+    <string name="settings_max_tokens_title">Размер контекста</string>
+    <string name="settings_max_tokens_subtitle">По умолчанию 4096. Увеличение до 6144 или 8192 даёт больше места для длинной переписки и размышлений.</string>
+    <string name="settings_max_tokens_warning">Значения выше 4096 требуют больше памяти и могут замедлить начало ответа. При нехватке памяти включится 4096.</string>
+    <string name="settings_max_tokens_reloading">Перезагрузка модели (контекст %1$d)…</string>
     <string name="settings_stream_render_title">Отрисовка ответа</string>
     <string name="settings_stream_render_subtitle">Как часто обновлять экран во время генерации. Применяется сразу без перезагрузки модели.</string>
     <string name="settings_developer_title">Для разработчика</string>
-    <string name="settings_developer_subtitle">Показывает кнопку «Диагностика» в боковом меню с логами движка и метриками инференса.</string>
-    <string name="settings_compact_metrics_title">Компактная плашка метрик в чате</string>
-    <string name="settings_compact_metrics_subtitle">Выводить тонкую строку с моделью, бэкендом, TTFT и tok/s под последним ответом.</string>
+    <string name="settings_developer_subtitle">Открывает раздел «Диагностика» с техническими журналами и показателями работы.</string>
+    <string name="settings_compact_metrics_title">Компактная строка показателей в чате</string>
+    <string name="settings_compact_metrics_subtitle">Показывать краткую техническую строку под последним ответом.</string>
     <string name="action_diagnostics">Диагностика</string>
     <string name="diagnostics_title">Диагностика</string>
     <string name="diagnostics_last_run_title">Последний запуск</string>
@@ -160,6 +167,19 @@
     <string name="diagnostics_logs_empty">Логи пусты.</string>
     <string name="diagnostics_copied_toast">Логи и метрики скопированы</string>
     <string name="diagnostics_cleared_toast">Журнал диагностики очищен</string>
+    <string name="diagnostics_test_notification_button">Тестовое уведомление сейчас</string>
+    <string name="diagnostics_test_notification_sent">Тестовое уведомление отправлено напрямую (без AlarmManager)</string>
+    <string name="diagnostics_test_notification_failed">Не удалось показать уведомление: %1$s</string>
+    <string name="diagnostics_test_notification_title">Тест уведомления AI Diary</string>
+    <string name="diagnostics_test_notification_body">Прямой вызов notify() в обход AlarmManager</string>
+    <string name="diagnostics_notif_status_title">Разрешения и канал уведомлений</string>
+    <string name="diagnostics_notif_request_permission">Запросить</string>
+    <string name="diagnostics_notif_open_settings">Настройки</string>
+    <string name="diagnostics_notif_perm_app_enabled">Система (areNotificationsEnabled)</string>
+    <string name="diagnostics_notif_channel_format">Канал: %1$s (imp=%2$d)</string>
+    <string name="diagnostics_notif_channel_blocked">заблок.</string>
+    <string name="diagnostics_notif_all_disabled_notice">Уведомления отключены в настройках системы — включите их, чтобы напоминания приходили.</string>
+    <string name="diagnostics_notif_settings_action">Настройки</string>
     <string name="cd_diagnostics_icon">Диагностика</string>
 
     <string name="action_calendar">Календарь</string>
@@ -182,6 +202,17 @@
     <string name="calendar_exact_alarm_hint">Точные будильники ограничены системой — уведомления могут срабатывать с небольшой задержкой.</string>
     <string name="calendar_exact_alarm_settings">Открыть</string>
     <string name="calendar_notifications_denied">Разрешите уведомления в настройках, чтобы не пропускать напоминания.</string>
+    <string name="calendar_permissions_title">Уведомления и напоминания</string>
+    <string name="calendar_perm_notifications">Уведомления</string>
+    <string name="calendar_perm_exact_alarm">Точные напоминания</string>
+    <string name="calendar_perm_battery">Работа в фоне без ограничений</string>
+    <string name="calendar_perm_channel">Канал уведомлений включён</string>
+    <string name="calendar_perm_channel_blocked">Канал уведомлений отключён в системе</string>
+    <string name="calendar_perm_ok">Вкл</string>
+    <string name="calendar_perm_warn">Нужно</string>
+    <string name="calendar_perm_open_settings">Настройки</string>
+    <string name="settings_notif_subtitle">Настройте системные разрешения, чтобы напоминания приходили вовремя даже при закрытом приложении.</string>
+    <string name="settings_notif_request_permission">Разрешить</string>
     <string name="calendar_delete_title">Удалить напоминание?</string>
     <string name="calendar_delete_body">Напоминание «%1$s» будет удалено.</string>
     <string name="reminder_deleted_notice">Напоминание удалено</string>

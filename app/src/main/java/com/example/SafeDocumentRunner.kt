@@ -270,7 +270,7 @@ class SafeDocumentRunner private constructor(
                     )
                 )
                 is LlmCallResult.EmptyOutput -> Result.failure(
-                    Exception("Модель вернула пустой ответ (rawLength=${call.rawLength}, finishReason=${call.finishReason}).")
+                    Exception("Модель вернула пустой ответ. Попробуйте переформулировать запрос.")
                 )
                 is LlmCallResult.Error -> Result.failure(
                     Exception(formatErrorMessage(call), call.cause)
@@ -425,7 +425,7 @@ class SafeDocumentRunner private constructor(
                     stageLabel = "Финал",
                     currentPart = 1,
                     totalParts = 1,
-                    detailMessage = "Этап Финал · формирую ответ"
+                    detailMessage = "Формирую ответ…"
                 )
             )
             val outcome = executeWithRetry(
@@ -564,9 +564,9 @@ class SafeDocumentRunner private constructor(
                         currentPart = stepNum,
                         totalParts = selectedChunks.size,
                         detailMessage = if (usedSelectiveMap) {
-                            "Релевантные части $stepNum/${selectedChunks.size} (#$origPartNum) · этап Map"
+                            "Читаю подходящие части: $stepNum из ${selectedChunks.size}"
                         } else {
-                            "Часть $stepNum/${selectedChunks.size} · этап Map"
+                            "Читаю часть $stepNum из ${selectedChunks.size}"
                         }
                     )
                 )
@@ -734,7 +734,7 @@ class SafeDocumentRunner private constructor(
                             stageLabel = "Reduce",
                             currentPart = partNum,
                             totalParts = batches.size,
-                            detailMessage = "Сжатие выжимок: проход $reduceRound · часть $partNum/${batches.size}"
+                            detailMessage = "Объединяю заметки: шаг $reduceRound · часть $partNum из ${batches.size}"
                         )
                     )
 
@@ -891,7 +891,7 @@ class SafeDocumentRunner private constructor(
                     stageLabel = "Финал",
                     currentPart = 1,
                     totalParts = 1,
-                    detailMessage = "Этап Финал · формирую ответ"
+                    detailMessage = "Формирую ответ…"
                 )
             )
 
@@ -1219,10 +1219,7 @@ class SafeDocumentRunner private constructor(
                 )
             )
             is LlmCallResult.EmptyOutput -> Result.failure(
-                Exception(
-                    "Модель вернула пустой финальный ответ после повторной попытки " +
-                        "(rawLength=${call.rawLength}, finishReason=${call.finishReason})."
-                )
+                Exception("Модель вернула пустой ответ после повторной попытки.")
             )
             is LlmCallResult.Error -> Result.failure(
                 Exception(formatErrorMessage(call), call.cause)
@@ -1243,8 +1240,7 @@ class SafeDocumentRunner private constructor(
                     )
                 } else {
                     val finalWithWarning = if (emptyAfterRetryChunks > 0) {
-                        val listPreview = failedChunkMarkers.take(4).joinToString(", ")
-                        "⚠️ Часть документа не удалось прочитать (пустой ответ модели: $emptyAfterRetryChunks; $listPreview).\n\n$cleaned"
+                        "⚠️ Часть документа не удалось прочитать ($emptyAfterRetryChunks).\n\n$cleaned"
                     } else {
                         cleaned
                     }
@@ -1397,18 +1393,11 @@ class SafeDocumentRunner private constructor(
         }
         val parts = mutableListOf<String>()
         if (includePerfMetrics) {
-            parts.add("чанки $chunksBeforeFilter→$chunksAfterFilter")
-            parts.add("LLM $llmCallCount")
-            if (ttftMs > 0L) {
-                parts.add("TTFT ${ttftMs}мс")
-            }
-            if (avgChunkMs > 0L) {
-                parts.add("~${avgChunkMs}мс/чанк")
-            }
-            parts.add(formatDurationCompact(totalMs))
+            parts.add("Частей: $chunksAfterFilter")
+            parts.add("Время: ${formatDurationCompact(totalMs)}")
         }
-        if (skippedEmptyChunks > 0) parts.add("пропущено пустых чанков: $skippedEmptyChunks")
-        if (retriedSteps > 0) parts.add("ретраев: $retriedSteps")
+        if (skippedEmptyChunks > 0) parts.add("пропущено пустых частей: $skippedEmptyChunks")
+        if (retriedSteps > 0) parts.add("повторов: $retriedSteps")
         if (emptyAfterRetryChunks > 0) parts.add("не прочитано: $emptyAfterRetryChunks")
         return parts.joinToString(" · ")
     }

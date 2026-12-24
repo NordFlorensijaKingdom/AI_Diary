@@ -2,10 +2,6 @@ package com.example.ui
 
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
-import android.content.Intent
-import android.net.Uri
-import android.os.Build
-import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -44,7 +40,6 @@ import androidx.compose.material.icons.outlined.AccessTime
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Repeat
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material3.AlertDialog
@@ -69,6 +64,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -87,6 +83,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.RecurrenceRule
 import com.example.ReminderItem
@@ -103,7 +102,6 @@ private enum class CalendarListTab {
 @Composable
 fun RemindersCalendarScreen(
     reminders: List<ReminderItem>,
-    canScheduleExactAlarms: Boolean,
     userNotice: String?,
     onNoticeShown: () -> Unit,
     onBack: () -> Unit,
@@ -115,9 +113,22 @@ fun RemindersCalendarScreen(
 ) {
     BackHandler(onBack = onBack)
 
-    val context = LocalContext.current
-    val tz = remember { TimeZone.getDefault() }
-    val todayCal = remember { Calendar.getInstance(tz) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var tz by remember { mutableStateOf(TimeZone.getDefault()) }
+    var todayCal by remember { mutableStateOf(Calendar.getInstance(tz)) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val freshTz = TimeZone.getDefault()
+                tz = freshTz
+                todayCal = Calendar.getInstance(freshTz)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val todayYear = todayCal.get(Calendar.YEAR)
     val todayMonth = todayCal.get(Calendar.MONTH)
     val todayDay = todayCal.get(Calendar.DAY_OF_MONTH)
@@ -230,54 +241,6 @@ fun RemindersCalendarScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (!canScheduleExactAlarms && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    item(key = "exact_alarm_hint") {
-                        Surface(
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.NotificationsActive,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Text(
-                                    text = stringResource(R.string.calendar_exact_alarm_hint),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                TextButton(
-                                    onClick = {
-                                        runCatching {
-                                            val intent = Intent(
-                                                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
-                                                Uri.parse("package:${context.packageName}")
-                                            )
-                                            context.startActivity(intent)
-                                        }
-                                    },
-                                    modifier = Modifier.testTag("calendar_exact_alarm_button")
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.calendar_exact_alarm_settings),
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
                 item(key = "month_calendar_card") {
                     MonthCalendarCard(
                         year = visibleYear,
@@ -1070,3 +1033,4 @@ private fun ReminderEditorDialog(
         }
     )
 }
+

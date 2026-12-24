@@ -661,8 +661,8 @@ class DiaryStorage(context: Context) {
                     }
                 }
             }
-            if (primaryFailure != null) {
-                return@withContext Result.failure(primaryFailure!!)
+            primaryFailure?.let {
+                return@withContext Result.failure(it)
             }
             if (nonPrimaryFailures.isNotEmpty()) {
                 DiagnosticsLogStore.warn(
@@ -902,7 +902,8 @@ class DiaryStorage(context: Context) {
         rolePrompt: String = "",
         attachedFileNames: List<String> = emptyList(),
         currentDateTimePrompt: String? = null,
-        includeReminderInstructions: Boolean = false
+        includeReminderInstructions: Boolean = false,
+        explicitTargetDateTimeHint: String? = null
     ): String {
         val cleanRole = rolePrompt.trim()
         val fileHint = if (attachedFileNames.isNotEmpty()) {
@@ -917,7 +918,7 @@ class DiaryStorage(context: Context) {
             ""
         }
         val reminderHint = if (includeReminderInstructions && !currentDateTimePrompt.isNullOrBlank()) {
-            "\n" + buildReminderInstructionBlock(currentDateTimePrompt)
+            "\n" + buildReminderInstructionBlock(currentDateTimePrompt, explicitTargetDateTimeHint)
         } else {
             ""
         }
@@ -1186,10 +1187,23 @@ class DiaryStorage(context: Context) {
         const val CURRENT_TIME_MARKER = "Сейчас:"
         const val REMINDER_ACTION_MARKER = "У тебя есть встроенная система напоминаний через приложение."
 
-        fun buildReminderInstructionBlock(currentDateTimePrompt: String): String =
-            "$REMINDER_ACTION_MARKER Не говори, что не можешь ставить напоминания. " +
+        fun buildReminderInstructionBlock(
+            currentDateTimePrompt: String,
+            explicitTargetDateTimeHint: String? = null
+        ): String {
+            val explicitHintPart = if (!explicitTargetDateTimeHint.isNullOrBlank()) {
+                " $explicitTargetDateTimeHint"
+            } else {
+                ""
+            }
+            return "$REMINDER_ACTION_MARKER Не говори, что не можешь ставить напоминания. " +
+                "Текущее локальное время устройства: $currentDateTimePrompt. " +
                 """Добавь в конец ответа скрытый тег: <reminder_action>{"action":"create","datetime":"YYYY-MM-DDTHH:mm","title":"...","note":"...","recurrence":"ONCE"}</reminder_action> """ +
+                "Поле datetime указывай строго в локальном времени устройства (без Z и без UTC-сдвига). " +
+                "В формате YYYY-MM-DDTHH:mm: HH — часы, mm — минуты. «через N минут» прибавляет N ТОЛЬКО к минутам mm (не к часам HH; при mm >= 60 переноси +1 в HH). «через N часов» прибавляет N к часам HH. " +
+                "Отсчитывай «через N минут/часов», «сегодня», «завтра» от указанного времени$explicitHintPart " +
                 "(допустимые recurrence: ONCE, DAILY, WEEKLY, MONTHLY, YEARLY; action: create, update, delete; для update/delete укажи id или matchTitle)."
+        }
 
         private const val STATIC_SYSTEM_PROMPT =
             "Ты — точный локальный ассистент. Отвечай на русском языке, используй аккуратный Markdown. " +

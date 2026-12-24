@@ -30,6 +30,7 @@ import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -82,7 +83,8 @@ fun DiagnosticsScreen(
     snapshot: DiagnosticsSnapshot,
     onBack: () -> Unit,
     onClearLogs: () -> Unit,
-    snackbarHostState: SnackbarHostState
+    snackbarHostState: SnackbarHostState,
+    onTestNotificationNow: (() -> Pair<Boolean, String?>)? = null
 ) {
     BackHandler(onBack = onBack)
 
@@ -92,6 +94,8 @@ fun DiagnosticsScreen(
 
     val copiedMessage = stringResource(R.string.diagnostics_copied_toast)
     val clearedMessage = stringResource(R.string.diagnostics_cleared_toast)
+    val testSentMessage = stringResource(R.string.diagnostics_test_notification_sent)
+    val testFailedTemplate = stringResource(R.string.diagnostics_test_notification_failed)
 
     val displayedLogs by produceState(
         initialValue = emptyList(),
@@ -282,6 +286,45 @@ fun DiagnosticsScreen(
                                 Spacer(Modifier.width(6.dp))
                                 Text(
                                     text = stringResource(R.string.diagnostics_clear),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        if (onTestNotificationNow != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    val (ok, reason) = onTestNotificationNow()
+                                    scope.launch {
+                                        val msg = if (ok) {
+                                            testSentMessage
+                                        } else {
+                                            String.format(
+                                                Locale.getDefault(),
+                                                testFailedTemplate,
+                                                reason ?: "неизвестная ошибка"
+                                            )
+                                        }
+                                        snackbarHostState.showSnackbar(msg)
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("diagnostics_test_notification_button"),
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.NotificationsActive,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.diagnostics_test_notification_button),
                                     maxLines = 1,
                                     softWrap = false,
                                     overflow = TextOverflow.Ellipsis

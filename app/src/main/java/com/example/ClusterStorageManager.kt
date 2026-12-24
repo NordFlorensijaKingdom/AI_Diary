@@ -1031,7 +1031,12 @@ class ClusterStorageManager(
             approxTokens = TokenEstimator.estimateTokens(DiaryCodec.serializeClusterBlock(cluster)),
             tier = cluster.tier,
             updatedAtMillis = cluster.updatedAtMillis,
-            updatedAtIso = DiaryCodec.todayIso(),
+            updatedAtIso = if (cluster.updatedAtMillis > 0L) {
+                java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+                    .format(java.util.Date(cluster.updatedAtMillis))
+            } else {
+                DiaryCodec.todayIso()
+            },
             factCount = cluster.lines.size,
             entities = entities,
             aliases = aliases

@@ -137,6 +137,7 @@ fun ChatScreen(
     onCreateChat: () -> Unit,
     onSelectChat: (String) -> Unit,
     onRenameChat: (chatId: String, newTitle: String) -> Unit,
+    onPinChat: (String) -> Unit,
     onDeleteChat: (String) -> Unit,
     onSendMessage: (String) -> Unit,
     onStopGeneration: () -> Unit,
@@ -228,6 +229,7 @@ fun ChatScreen(
                     coroutineScope.launch { drawerState.close() }
                 },
                 onRenameChat = onRenameChat,
+                onPinChat = onPinChat,
                 onDeleteChat = onDeleteChat
             )
         }

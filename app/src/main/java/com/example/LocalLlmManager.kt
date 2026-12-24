@@ -254,8 +254,10 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val engineMutex = Mutex()
     private val nativeStateLock = Any()
+    private val modelsDirPath: File
+        get() = File(context.filesDir, MODELS_DIR_NAME)
     private val modelsDir: File
-        get() = File(context.filesDir, MODELS_DIR_NAME).apply { mkdirs() }
+        get() = modelsDirPath.apply { mkdirs() }
 
     @Volatile private var engine: Engine? = null
     @Volatile private var loadedModelPath: String? = null
@@ -439,7 +441,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
 
     fun isInAppStorage(path: String): Boolean {
         return runCatching {
-            File(path).canonicalPath.startsWith(modelsDir.canonicalPath + File.separator)
+            File(path).canonicalPath.startsWith(modelsDirPath.canonicalPath + File.separator)
         }.getOrDefault(false)
     }
 
@@ -630,15 +632,19 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 return@withContext Result.failure(Exception("Выбранный файл модели пуст (0 байт)."))
             }
 
-            if (destFile.exists()) {
-                if (loadedModelPath == destFile.absolutePath) {
-                    engineMutex.withLock { closeInternal() }
-                }
-                destFile.delete()
+            if (destFile.exists() && loadedModelPath == destFile.absolutePath) {
+                engineMutex.withLock { closeInternal() }
             }
             if (!tempFile.renameTo(destFile)) {
-                tempFile.delete()
-                return@withContext Result.failure(Exception("Не удалось сохранить файл модели в папку приложения."))
+                val backupFile = File(modelsDir, "$safeName.bak")
+                if (backupFile.exists()) backupFile.delete()
+                val backedUp = destFile.exists() && destFile.renameTo(backupFile)
+                if (!tempFile.renameTo(destFile)) {
+                    if (backedUp) backupFile.renameTo(destFile)
+                    tempFile.delete()
+                    return@withContext Result.failure(Exception("Не удалось сохранить файл модели в папку приложения."))
+                }
+                if (backedUp) backupFile.delete()
             }
 
             onProgress(destFile.length(), destFile.length())
@@ -724,15 +730,19 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 }
             }
 
-            if (destFile.exists()) {
-                if (loadedModelPath == destFile.absolutePath) {
-                    engineMutex.withLock { closeInternal() }
-                }
-                destFile.delete()
+            if (destFile.exists() && loadedModelPath == destFile.absolutePath) {
+                engineMutex.withLock { closeInternal() }
             }
             if (!tempFile.renameTo(destFile)) {
-                tempFile.delete()
-                return@withContext Result.failure(Exception("Не удалось сохранить модель в папку приложения."))
+                val backupFile = File(modelsDir, "$safeName.bak")
+                if (backupFile.exists()) backupFile.delete()
+                val backedUp = destFile.exists() && destFile.renameTo(backupFile)
+                if (!tempFile.renameTo(destFile)) {
+                    if (backedUp) backupFile.renameTo(destFile)
+                    tempFile.delete()
+                    return@withContext Result.failure(Exception("Не удалось сохранить модель в папку приложения."))
+                }
+                if (backedUp) backupFile.delete()
             }
 
             onProgress(destFile.length(), destFile.length())
@@ -977,19 +987,20 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                                     contextFallbackReason =
                                         "GPU init failed при maxNumTokens=$requestedMaxNumTokens ($gpuErrMsg) и при " +
                                             "${TokenEstimator.MAX_CONTEXT_TOKENS} ($gpu4096ErrMsg) — откат на ${TokenEstimator.MAX_CONTEXT_TOKENS} + CPU"
-                                    setMaxNumTokensPreference(TokenEstimator.MAX_CONTEXT_TOKENS)
                                     DiagnosticsLogStore.warn(
                                         DIAG_TAG,
                                         "GPU init failed for ${file.name} и на ${TokenEstimator.MAX_CONTEXT_TOKENS} — безопасный откат на CPU: " +
                                             "contextFallbackReason=$contextFallbackReason"
                                     )
                                     delay(120L)
-                                    buildAndInitializeEngine(
+                                    val cpuEngine = buildAndInitializeEngine(
                                         targetAbsPath,
                                         cacheDir,
                                         Backend.CPU(),
                                         TokenEstimator.MAX_CONTEXT_TOKENS
                                     )
+                                    setMaxNumTokensPreference(TokenEstimator.MAX_CONTEXT_TOKENS)
+                                    cpuEngine
                                 }
                             } else {
                                 gpuFailureReason = gpuErrMsg
@@ -1047,14 +1058,14 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 closeInternal()
                 DiagnosticsLogStore.error(DIAG_TAG, "Engine init OOM: ${File(modelPath).name}")
                 Result.failure(
-                    Exception("Недостаточно оперативной памяти для загрузки модели (gemma-4-E4B требует ~4–6 ГБ свободной ОЗУ).")
+                    Exception("Недостаточно оперативной памяти для загрузки модели. Попробуйте более лёгкую модель или размер контекста 4096.")
                 )
             } catch (e: LinkageError) {
                 closeInternal()
                 val msg = e.localizedMessage ?: e.javaClass.simpleName
                 DiagnosticsLogStore.error(DIAG_TAG, "Engine init LinkageError: $msg")
                 Result.failure(
-                    Exception("Нативная библиотека LiteRT-LM не поддерживается на этом устройстве/эмуляторе: $msg")
+                    Exception("Эта модель не поддерживается на текущем устройстве. Подробности доступны в «Диагностике».")
                 )
             } catch (e: Exception) {
                 closeInternal()
@@ -1062,21 +1073,15 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 val code = parseStatusCode(rawMessage)
                 DiagnosticsLogStore.error(
                     DIAG_TAG,
-                    "Engine init error${code?.let { " (Status Code $it)" } ?: ""}: $rawMessage"
+                    "Engine init error${code?.let { " (Status Code $it)" } ?: ""}: $rawMessage · path=$modelPath"
                 )
-                val sizeInfo = formatBytes(File(modelPath).takeIf { it.exists() }?.length() ?: 0L)
                 val diagnosticMessage = if (
                     rawMessage.contains("tflite_weights", ignoreCase = true) ||
                     rawMessage.contains("tf_lite_embedder", ignoreCase = true)
                 ) {
-                    "Не удалось открыть встроенную секцию весов (tflite_weights:tf_lite_embedder).\n\n" +
-                        "Файл: $modelPath ($sizeInfo)\n\n" +
-                        "Возможные причины:\n" +
-                        "1. Модель собрана с внешними секциями весов (litert-lm-builder ≥ 0.19.2) — требуется свежая версия библиотеки litertlm-android (0.21.0+) или сборка модели с флагом --weights-in-model-graph.\n" +
-                        "2. Файл модели скачался не полностью или повреждён (сверьте размер с официальной карточкой: ~3.66 ГБ для gemma-4-E4B-it.litertlm).\n\n" +
-                        "Техническая ошибка:\n$rawMessage"
+                    "Не удалось открыть файл модели. Возможно, он скачался не полностью, повреждён или несовместим с этой версией приложения. Подробности доступны в «Диагностике»."
                 } else {
-                    "Ошибка инициализации LiteRT-LM: $rawMessage"
+                    "Не удалось запустить модель. Подробности доступны в «Диагностике»."
                 }
                 Result.failure(Exception(diagnosticMessage))
             }
@@ -1116,11 +1121,14 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
     }
 
     fun cancelGeneration(caller: String, reason: String, jobId: Long? = null) {
-        val conv = synchronized(nativeStateLock) { activeConversation }
+        val conv = synchronized(nativeStateLock) {
+            cancelRequested = true
+            activeConversation
+        }
         if (conv == null) {
             DiagnosticsLogStore.info(
                 DIAG_TAG,
-                "cancelGeneration skipped (no active session) · caller=$caller · reason=$reason · jobId=${jobId ?: "none"}"
+                "cancelGeneration queued (no active session yet) · caller=$caller · reason=$reason · jobId=${jobId ?: "none"}"
             )
             return
         }
@@ -1207,7 +1215,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         onPartialText: suspend (String) -> Unit = {}
     ): LlmCallResult = withContext(Dispatchers.IO) {
         engineMutex.withLock {
-            if (isClosed) {
+            if (isClosed || !kotlinx.coroutines.currentCoroutineContext().isActive) {
                 return@withLock LlmCallResult.Cancelled
             }
             val activeEngine = synchronized(nativeStateLock) { engine }
@@ -1445,6 +1453,9 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                                 (thinkingForRecord?.let { " · mode=${if (it) "thinking" else "simple"}" } ?: "")
                         )
                     }
+                }
+                if (cancelRequested || isClosed) {
+                    return@withContext LlmCallResult.Cancelled
                 }
                 if (reusedExisting) {
                     DiagnosticsLogStore.info(
@@ -1702,7 +1713,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 )
                 LlmCallResult.Error(
                     code = code,
-                    message = "Ошибка нативной библиотеки LiteRT-LM: $msg",
+                    message = "Ошибка работы модели на устройстве. Подробности доступны в «Диагностике».",
                     cause = e
                 )
             } catch (e: Exception) {
@@ -1725,7 +1736,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                     )
                     LlmCallResult.Error(
                         code = code,
-                        message = "Ошибка генерации LiteRT-LM: $msg",
+                        message = "Не удалось получить ответ от модели. Подробности доступны в «Диагностике».",
                         cause = e
                     )
                 }
@@ -1793,7 +1804,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 )
             )
             is LlmCallResult.EmptyOutput -> Result.failure(
-                Exception("Модель вернула пустой ответ (rawLength=${call.rawLength}, finishReason=${call.finishReason})")
+                Exception("Модель вернула пустой ответ. Попробуйте переформулировать запрос.")
             )
             is LlmCallResult.Cancelled -> Result.success(
                 LlmGenerationResult(
@@ -1881,13 +1892,31 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         )
 
     override fun releaseReusableSession() {
-        synchronized(nativeStateLock) {
-            if (activeSessionKey != null) {
-                val conv = activeConversation
-                activeConversation = null
-                activeSessionKey = null
-                activeSessionUsedTokens = 0
+        if (engineMutex.tryLock()) {
+            val conv: Conversation?
+            try {
+                conv = synchronized(nativeStateLock) {
+                    if (activeSessionKey != null) {
+                        val existing = activeConversation
+                        activeConversation = null
+                        activeSessionKey = null
+                        activeSessionUsedTokens = 0
+                        existing
+                    } else {
+                        null
+                    }
+                }
                 runCatching { conv?.close() }
+            } finally {
+                engineMutex.unlock()
+            }
+        } else {
+            synchronized(nativeStateLock) {
+                if (activeSessionKey != null) {
+                    pendingSessionReset = true
+                    activeSessionKey = null
+                    activeSessionUsedTokens = 0
+                }
             }
         }
     }

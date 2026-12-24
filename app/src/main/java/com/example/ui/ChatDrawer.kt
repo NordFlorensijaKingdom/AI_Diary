@@ -68,6 +68,7 @@ fun ChatDrawerContent(
     onCreateChat: () -> Unit,
     onSelectChat: (String) -> Unit,
     onRenameChat: (chatId: String, newTitle: String) -> Unit,
+    onPinChat: (chatId: String) -> Unit,
     onDeleteChat: (chatId: String) -> Unit
 ) {
     var chatToRenameId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -255,6 +256,9 @@ fun ChatDrawerContent(
                             renameDraft = chat.title
                             chatToRenameId = chat.id
                         },
+                        onRequestPin = {
+                            onPinChat(chat.id)
+                        },
                         onRequestDelete = {
                             chatToDeleteId = chat.id
                         }
@@ -374,6 +378,7 @@ private fun DrawerChatRow(
     isPinned: Boolean,
     onSelect: () -> Unit,
     onRequestRename: () -> Unit,
+    onRequestPin: () -> Unit,
     onRequestDelete: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -482,6 +487,32 @@ private fun DrawerChatRow(
                             text = stringResource(R.string.action_rename_chat),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    StyledPopupMenuItem(
+                        selected = isPinned,
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (isPinned) Icons.Rounded.PushPin else Icons.Outlined.PushPin,
+                                contentDescription = null,
+                                tint = if (isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            if (!isPinned) {
+                                onRequestPin()
+                            }
+                        },
+                        modifier = Modifier.testTag("menu_pin_chat")
+                    ) {
+                        Text(
+                            text = stringResource(if (isPinned) R.string.action_chat_pinned else R.string.action_pin_chat),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis

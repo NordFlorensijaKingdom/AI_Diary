@@ -297,8 +297,8 @@ class DocumentPipelineTest {
         val capturedFinalPrompt = requireNotNull(finalUserPrompt) { "Expected Final prompt" }
         assertTrue("Final should include sanitized memory", capturedFinalPrompt.contains("C01|Проект"))
         assertFalse("Final memory should strip [W:HIGH]", capturedFinalPrompt.contains("[W:HIGH]"))
-        assertTrue(progressEvents.any { it.detailMessage.contains("· этап Map") })
-        assertTrue(progressEvents.any { it.detailMessage == "Этап Финал · формирую ответ" })
+        assertTrue(progressEvents.any { it.detailMessage.startsWith("Читаю ") })
+        assertTrue(progressEvents.any { it.detailMessage == "Формирую ответ…" })
     }
 
     @Test

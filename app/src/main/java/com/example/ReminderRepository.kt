@@ -106,13 +106,22 @@ class ReminderRepository(private val rootDir: File) {
     suspend fun findByIdOrTitle(id: String?, titleQuery: String?): ReminderItem? {
         readCounter.incrementAndGet()
         val list = ensureLoadedLocked()
-        if (!id.isNullOrBlank()) {
-            list.firstOrNull { it.id == id }?.let { return it }
+        val normalizedId = id?.trim().orEmpty()
+        if (normalizedId.isNotEmpty()) {
+            list.firstOrNull { it.id.equals(normalizedId, ignoreCase = true) }?.let { return it }
+            if (normalizedId.length >= 6) {
+                val prefixMatches = list.filter { it.id.startsWith(normalizedId, ignoreCase = true) }
+                if (prefixMatches.size == 1) return prefixMatches.first()
+            }
         }
         val query = titleQuery?.trim()?.lowercase().orEmpty()
         if (query.isEmpty()) return null
         return list.firstOrNull { it.title.trim().lowercase() == query }
-            ?: list.firstOrNull { it.title.lowercase().contains(query) || query.contains(it.title.lowercase()) }
+            ?: list.firstOrNull { it.title.lowercase().contains(query) }
+            ?: list.firstOrNull {
+                val t = it.title.trim().lowercase()
+                t.length >= 3 && query.contains(t)
+            }
     }
 
     /**
@@ -184,6 +193,12 @@ class ReminderRepository(private val rootDir: File) {
         }
         if (backupFile.exists()) {
             val restored = runCatching { deserializeReminders(backupFile.readText(Charsets.UTF_8)) }
+                .onFailure {
+                    DiagnosticsLogStore.error(
+                        DIAG_TAG,
+                        "Не удалось прочитать резервную копию $BACKUP_FILE_NAME: ${it.localizedMessage}"
+                    )
+                }
                 .getOrNull()
             if (restored != null) {
                 DiagnosticsLogStore.info(DIAG_TAG, "Напоминания восстановлены из $BACKUP_FILE_NAME")
@@ -198,6 +213,36 @@ class ReminderRepository(private val rootDir: File) {
         private const val BACKUP_FILE_NAME = "reminders.json.bak"
         private const val MAX_PROMPT_ITEMS = 20
         private const val DIAG_TAG = "ReminderRepository"
+
+        @Volatile
+        private var cachedInstance: ReminderRepository? = null
+
+        @Volatile
+        private var cachedRootPath: String? = null
+
+        /**
+         * Глобальный экземпляр репозитория на директорию filesDir приложения.
+         * Обеспечивает общий кэш между UI (ChatViewModel) и фоновыми Receiver'ами.
+         */
+        fun getInstance(context: Context): ReminderRepository {
+            val filesDir = context.applicationContext.filesDir
+            val targetPath = filesDir.absolutePath
+            val existing = cachedInstance
+            if (existing != null && cachedRootPath == targetPath) {
+                return existing
+            }
+            return synchronized(this) {
+                val rechecked = cachedInstance
+                if (rechecked != null && cachedRootPath == targetPath) {
+                    rechecked
+                } else {
+                    ReminderRepository(filesDir).also {
+                        cachedInstance = it
+                        cachedRootPath = targetPath
+                    }
+                }
+            }
+        }
 
         internal fun serializeReminders(items: List<ReminderItem>): String {
             val arr = JSONArray()

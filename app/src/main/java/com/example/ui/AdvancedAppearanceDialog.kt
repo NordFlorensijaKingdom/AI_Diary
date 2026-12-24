@@ -697,7 +697,7 @@ private fun ColorPickerModal(
                             hexError = raw.trim().isNotEmpty()
                         }
                     },
-                    label = { Text("HEX-код (#RRGGBB)") },
+                    label = { Text("Код цвета (#RRGGBB)") },
                     isError = hexError,
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),

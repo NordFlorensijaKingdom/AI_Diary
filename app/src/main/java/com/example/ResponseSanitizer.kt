@@ -264,7 +264,7 @@ object ResponseSanitizer {
                     ""
                 } else {
                     internalDiaryMarkerRegex.replace(trimmed, "")
-                        .replace(Regex("""\s{2,}"""), " ")
+                        .replace(multiWhitespaceRegex, " ")
                         .trim()
                 }
             }
@@ -277,6 +277,7 @@ object ResponseSanitizer {
         setOf(RegexOption.IGNORE_CASE)
     )
     private val zeroWidthControlRegex = Regex("""[\u0000-\u0008\u000B\u000C\u000E-\u001F\u200B-\u200F\u2028-\u202F\uFEFF]""")
+    private val multiWhitespaceRegex = Regex("""\s{2,}""")
     private val tableBorderOnlyRegex = Regex("""^[\s|+=\-_*~.:;\\/()\[\]{}#─━│┃┌┐└┘├┤┬┴┼═║╔╗╚╝╠╣╦╩╬·•]+$""")
 
     /**

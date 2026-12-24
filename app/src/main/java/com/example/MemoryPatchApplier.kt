@@ -610,7 +610,8 @@ class MemoryPatchApplier(
             DiaryType.SMART_FAST -> {
                 val high = result.filter { it.contains("[W:HIGH]") }
                 val other = result.filterNot { it.contains("[W:HIGH]") }
-                (high + other.takeLast(6)).take(12)
+                val allowedOther = (12 - high.size).coerceIn(0, 6)
+                (high.takeLast(12) + other.takeLast(allowedOther)).take(12)
             }
             else -> result
         }

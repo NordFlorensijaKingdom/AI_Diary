@@ -97,7 +97,7 @@ object DocumentTextExtractor {
                 "doc" -> {
                     val outcome = extractDocWithMeta(bytes)
                     if (outcome.second) {
-                        val w = "Файл .doc обработан встроенным OLE2-парсером: часть сложного форматирования могла упроститься."
+                        val w = "Файл .doc обработан во встроенном режиме: часть сложного форматирования могла упроститься."
                         formatWarning = listOfNotNull(formatWarning, w).joinToString(" ")
                     }
                     outcome.first
@@ -105,7 +105,7 @@ object DocumentTextExtractor {
                 "xls" -> {
                     val outcome = extractXlsWithMeta(bytes)
                     if (outcome.second) {
-                        val w = "Файл .xls обработан встроенным BIFF8/OLE2-парсером: часть формул или стилей могла упроститься."
+                        val w = "Файл .xls обработан во встроенном режиме: часть формул или стилей могла упроститься."
                         formatWarning = listOfNotNull(formatWarning, w).joinToString(" ")
                     }
                     outcome.first
@@ -256,7 +256,6 @@ object DocumentTextExtractor {
             return "xls"
         }
 
-        if (declaredExt in SUPPORTED_EXTENSIONS) return declaredExt
         return declaredExt
     }
 

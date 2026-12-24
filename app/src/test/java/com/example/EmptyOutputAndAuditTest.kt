@@ -156,7 +156,7 @@ class EmptyOutputAndAuditTest {
         assertEquals(1, res.retriedSteps)
         assertEquals(0, res.emptyAfterRetryChunks)
         assertNotNull(res.analysisSummaryBadge)
-        assertTrue(res.analysisSummaryBadge!!.contains("ретраев: 1"))
+        assertTrue(res.analysisSummaryBadge!!.contains("повторов: 1"))
         val firstMap = fake.calls[0]
         val secondMap = fake.calls[1]
         assertFalse(firstMap.forceRecreateSession)

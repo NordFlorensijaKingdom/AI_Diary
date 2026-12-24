@@ -238,7 +238,7 @@ class DiaryBackgroundWorker(
                         )
                     } else {
                         val errReason = parsedResult.exceptionOrNull()?.localizedMessage
-                            ?: "Невалидный JSON после повторной попытки"
+                            ?: "Не удалось распознать ответ модели"
                         Log.w(TAG, "bgDiaryFallback chat=${task.chatId.take(6)} reason=$errReason")
                         val fallbackState = withContext(NonCancellable) {
                             if (!task.canProceed()) return@withContext null
@@ -258,18 +258,21 @@ class DiaryBackgroundWorker(
                         task.onSuccess(task.chatId, fallbackState, task.messagesDelta.coerceAtLeast(1), task.isAuto)
                     }
                 },
-                onFailure = { llmErr ->
+                onFailure = {
                     task.onFailure(
                         task.chatId,
-                        "Не удалось обновить дневник: ${llmErr.localizedMessage ?: "ошибка"}",
+                        "Не удалось обновить дневник. Попробуйте позже.",
                         task.isAuto
                     )
                 }
             )
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
         } catch (e: Exception) {
+            Log.w(TAG, "bgDiaryWorkerError chat=${task.chatId.take(6)}: ${e.javaClass.simpleName}: ${e.localizedMessage}")
             task.onFailure(
                 task.chatId,
-                "Ошибка фонового воркера: ${e.localizedMessage ?: e.javaClass.simpleName}",
+                "Не удалось обновить дневник. Попробуйте позже.",
                 task.isAuto
             )
         }
