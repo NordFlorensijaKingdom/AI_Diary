@@ -46,7 +46,7 @@ enum class LlmBackendPreference(
 
     companion object {
         fun fromId(id: String?): LlmBackendPreference =
-            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: AUTO
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: CPU
 
         fun toUiLabel(backendName: String): String = when (backendName.trim().uppercase()) {
             "AUTO" -> AUTO.uiLabel
@@ -232,6 +232,67 @@ object Gemma4ModelDetector {
     }
 }
 
+/**
+ * Определяет все модели, поддерживающие режим размышлений (thinking/reasoning),
+ * включая семейства и модели, которых нет в предустановленном списке, а также
+ * модели, у которых наличие размышлений было обнаружено во время генерации.
+ */
+object ThinkingModelDetector {
+    private val thinkingNameRegex = Regex(
+        """gemma[\s\-_]*4(?=$|[\s\-_.]|e\d|it\b)|""" +
+            """qwen[\s\-_]*3(?:\.\d+)?(?=$|[\s\-_.]|b\b|coder|instruct|thinking|vl)|""" +
+            """\bqwq\b|""" +
+            """ornith|""" +
+            """deepseek[\s\-_]*(?:r\d|reasoner|distill|v3[\s._]?[12])|""" +
+            """(?:^|[\s\-_.])r1(?:$|[\s\-_.])|""" +
+            """reason(?:er|ing)|""" +
+            """think(?:er|ing)?|""" +
+            """openthinker|""" +
+            """smollm[\s\-_]*3|""" +
+            """gpt[\s\-_]*oss|""" +
+            """magistral|""" +
+            """glm[\s\-_]*(?:z1|4[\s._]?[567]|5)|""" +
+            """minimax[\s\-_]*m1|""" +
+            """kimi[\s\-_]*k\d|""" +
+            """exaone[\s\-_]*deep|""" +
+            """skywork[\s\-_]*o1|""" +
+            """sky[\s\-_]*t1|""" +
+            """bespoke[\s\-_]*stratos|""" +
+            """chain[\s\-_]*of[\s\-_]*thought|""" +
+            """(?:^|[\s\-_.])(?:cot|o1|o3|o4)(?:$|[\s\-_.])|""" +
+            """nemotron[\s\-_]*(?:nano|super|ultra|think|reason)|""" +
+            """seed[\s\-_]*thinking|""" +
+            """(?:^|[\s\-_.])s1(?:[\s._]\d)?(?:$|[\s\-_.])""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val thinkingTagRegex = Regex(
+        """<\|channel>\s*thought\b|<thought>|</thought>|<think>|</think>|<｜think｜>|<｜/think｜>""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun supportsThinkingByName(modelNameOrPath: String?): Boolean {
+        if (modelNameOrPath.isNullOrBlank()) return false
+        val baseName = modelNameOrPath.substringAfterLast('/').substringAfterLast('\\')
+        return thinkingNameRegex.containsMatchIn(baseName)
+    }
+
+    fun supportsThinking(
+        modelNameOrPath: String?,
+        discoveredPaths: Set<String> = emptySet()
+    ): Boolean {
+        if (modelNameOrPath.isNullOrBlank()) return false
+        if (discoveredPaths.contains(modelNameOrPath)) return true
+        return supportsThinkingByName(modelNameOrPath)
+    }
+
+    fun outputContainsThinkingTags(rawText: String, channelThought: String = ""): Boolean {
+        if (channelThought.isNotBlank()) return true
+        if (rawText.isEmpty()) return false
+        return thinkingTagRegex.containsMatchIn(rawText)
+    }
+}
+
 data class AttachedFileDraft(
     val id: String = UUID.randomUUID().toString(),
     val fileName: String,
@@ -321,7 +382,7 @@ data class ChatUiState(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val customThemeOverrides: com.example.ui.theme.CustomThemeOverrides = com.example.ui.theme.CustomThemeOverrides(),
     val streamRenderMode: StreamRenderMode = StreamRenderMode.BALANCED,
-    val backendPreference: LlmBackendPreference = LlmBackendPreference.AUTO,
+    val backendPreference: LlmBackendPreference = LlmBackendPreference.CPU,
     val maxNumTokensPreference: Int = TokenEstimator.MAX_CONTEXT_TOKENS,
     val requestedMaxNumTokens: Int = TokenEstimator.MAX_CONTEXT_TOKENS,
     val activeMaxNumTokens: Int = TokenEstimator.MAX_CONTEXT_TOKENS,
@@ -329,6 +390,7 @@ data class ChatUiState(
     val activeBackendName: String = "",
     val activeBackendIsFallback: Boolean = false,
     val thinkingEnabled: Boolean = false,
+    val discoveredThinkingModelPaths: Set<String> = emptySet(),
     val developerModeEnabled: Boolean = false,
     val showCompactMetricsStrip: Boolean = false,
     val lastInferenceMetrics: InferenceMetricsRecord? = null,
@@ -373,6 +435,16 @@ data class ChatUiState(
         get() = when (val state = modelState) {
             is ModelState.Ready -> Gemma4ModelDetector.isGemma4(state.fileName) ||
                 Gemma4ModelDetector.isGemma4(state.filePath)
+            else -> false
+        }
+
+    val supportsThinkingForActiveModel: Boolean
+        get() = when (val state = modelState) {
+            is ModelState.Ready -> {
+                ModelProfileResolver.resolve(state.fileName, state.fileSizeBytes).supportsThinkingToggle ||
+                    ThinkingModelDetector.supportsThinking(state.fileName, discoveredThinkingModelPaths) ||
+                    ThinkingModelDetector.supportsThinking(state.filePath, discoveredThinkingModelPaths)
+            }
             else -> false
         }
 

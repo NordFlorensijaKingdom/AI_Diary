@@ -92,6 +92,7 @@ class ChatViewModel(
                 prefs.getInt(KEY_AUTO_UPDATE_THRESHOLD, DEFAULT_AUTO_UPDATE_THRESHOLD)
             ),
             thinkingEnabled = prefs.getBoolean(KEY_THINKING_ENABLED, false),
+            discoveredThinkingModelPaths = llmManager.getDiscoveredThinkingModelPaths(),
             developerModeEnabled = prefs.getBoolean(KEY_DEVELOPER_MODE, false),
             showCompactMetricsStrip = prefs.getBoolean(KEY_SHOW_COMPACT_METRICS, false),
             lastInferenceMetrics = DiagnosticsLogStore.state.value.lastMetrics,
@@ -223,7 +224,7 @@ class ChatViewModel(
         val current = _uiState.value
         if (current.backendPreference == preference) return
         val readyState = current.modelState as? ModelState.Ready
-        if (readyState != null && isModelSwitching) return
+        if (isModelSwitching) return
         llmManager.setBackendPreference(preference)
         _uiState.update { it.copy(backendPreference = preference) }
 
@@ -231,7 +232,6 @@ class ChatViewModel(
             isModelSwitching = true
             viewModelScope.launch {
                 try {
-                    prepareForModelSwitch()
                     _uiState.update {
                         it.copy(
                             modelState = ModelState.Loading(
@@ -243,7 +243,23 @@ class ChatViewModel(
                             )
                         )
                     }
+                    prepareForModelSwitch()
                     initializeLoadedModel(readyState.filePath, readyState.fileName)
+                } catch (c: CancellationException) {
+                    isModelSwitching = false
+                    throw c
+                } catch (e: Exception) {
+                    isModelSwitching = false
+                    _uiState.update {
+                        it.copy(
+                            modelState = ModelState.Error(
+                                message = e.localizedMessage ?: "Ошибка перезагрузки модели",
+                                lastFileName = readyState.fileName
+                            ),
+                            userNotice = "Не удалось перезагрузить ${readyState.fileName}",
+                            isErrorNotice = true
+                        )
+                    }
                 } finally {
                     isModelSwitching = false
                 }
@@ -254,9 +270,11 @@ class ChatViewModel(
     fun setMaxNumTokensPreference(maxNumTokens: Int) {
         val normalized = TokenEstimator.normalizeMaxNumTokens(maxNumTokens)
         val current = _uiState.value
-        if (current.maxNumTokensPreference == normalized) return
         val readyState = current.modelState as? ModelState.Ready
-        if (readyState != null && isModelSwitching) return
+        if (current.maxNumTokensPreference == normalized &&
+            (readyState == null || current.activeMaxNumTokens == normalized)
+        ) return
+        if (isModelSwitching) return
         llmManager.setMaxNumTokensPreference(normalized)
         _uiState.update {
             it.copy(
@@ -270,7 +288,6 @@ class ChatViewModel(
             isModelSwitching = true
             viewModelScope.launch {
                 try {
-                    prepareForModelSwitch()
                     _uiState.update {
                         it.copy(
                             modelState = ModelState.Loading(
@@ -282,7 +299,23 @@ class ChatViewModel(
                             )
                         )
                     }
+                    prepareForModelSwitch()
                     initializeLoadedModel(readyState.filePath, readyState.fileName)
+                } catch (c: CancellationException) {
+                    isModelSwitching = false
+                    throw c
+                } catch (e: Exception) {
+                    isModelSwitching = false
+                    _uiState.update {
+                        it.copy(
+                            modelState = ModelState.Error(
+                                message = e.localizedMessage ?: "Ошибка перезагрузки модели",
+                                lastFileName = readyState.fileName
+                            ),
+                            userNotice = "Не удалось перезагрузить ${readyState.fileName}",
+                            isErrorNotice = true
+                        )
+                    }
                 } finally {
                     isModelSwitching = false
                 }
@@ -292,7 +325,7 @@ class ChatViewModel(
 
     fun setThinkingEnabled(enabled: Boolean) {
         val currentState = _uiState.value
-        if (!currentState.isGemma4ModelActive) {
+        if (!currentState.supportsThinkingForActiveModel) {
             return
         }
         if (currentState.thinkingEnabled == enabled) {
@@ -305,7 +338,7 @@ class ChatViewModel(
         thinkingDebounceJob?.cancel()
         thinkingDebounceJob = viewModelScope.launch {
             delay(THINKING_DEBOUNCE_MS)
-            if (llmManager.isReady() && _uiState.value.isGemma4ModelActive) {
+            if (llmManager.isReady() && _uiState.value.supportsThinkingForActiveModel) {
                 llmManager.setThinkingEnabled(enabled)
             }
         }
@@ -417,6 +450,7 @@ class ChatViewModel(
 
     private fun drainPendingConsolidations() {
         if (!llmManager.isReady() || isForegroundHeavyBusy()) return
+        diaryWorker.clearForegroundInterrupt()
         val candidates = synchronized(pendingConsolidationChatIds) {
             pendingConsolidationChatIds.toList()
         }
@@ -525,6 +559,9 @@ class ChatViewModel(
         if (chatId.isBlank()) return
         viewModelScope.launch {
             val updatedIndex = chatStore.updateChatDiarySettings(chatId = chatId, diaryEnabled = enabled)
+            if (!_uiState.value.isGenerating) {
+                withContext(Dispatchers.IO) { llmManager.releaseReusableSession() }
+            }
             _uiState.update {
                 it.copy(
                     chats = updatedIndex.chats,
@@ -543,6 +580,9 @@ class ChatViewModel(
         if (chatId.isBlank()) return
         viewModelScope.launch {
             val updatedIndex = chatStore.updateChatDiarySettings(chatId = chatId, remindersEnabled = enabled)
+            if (!_uiState.value.isGenerating) {
+                withContext(Dispatchers.IO) { llmManager.releaseReusableSession() }
+            }
             _uiState.update {
                 it.copy(
                     chats = updatedIndex.chats,
@@ -699,64 +739,65 @@ class ChatViewModel(
 
     fun onModelFileSelected(uri: Uri) {
         if (_uiState.value.modelState is ModelState.Loading || isModelSwitching) return
+        isModelSwitching = true
 
         viewModelScope.launch {
-            val displayName = withContext(Dispatchers.IO) { llmManager.resolveDisplayName(uri) }
-            if (!displayName.endsWith(".litertlm", ignoreCase = true)) {
-                showNotice(appContext.getString(R.string.model_wrong_extension), isError = false)
-            }
-            prepareForModelSwitch()
-            _uiState.update {
-                it.copy(
-                    modelState = ModelState.Loading(
-                        fileName = displayName,
-                        statusMessage = "Копирование в папку приложения…",
-                        progressPercent = 0
-                    )
-                )
-            }
-
             try {
-                val copyResult = llmManager.copyUriToAppStorage(uri) { copied, total ->
-                val pct = if (total > 0L) ((copied * 100L) / total).toInt().coerceIn(0, 100) else null
-                _uiState.update { state ->
-                    val current = state.modelState
-                    if (current is ModelState.Loading && current.fileName == displayName) {
-                        state.copy(modelState = current.copy(progressPercent = pct))
-                    } else state
+                val displayName = withContext(Dispatchers.IO) { llmManager.resolveDisplayName(uri) }
+                if (!displayName.endsWith(".litertlm", ignoreCase = true)) {
+                    showNotice(appContext.getString(R.string.model_wrong_extension), isError = false)
                 }
-            }
+                prepareForModelSwitch()
+                _uiState.update {
+                    it.copy(
+                        modelState = ModelState.Loading(
+                            fileName = displayName,
+                            statusMessage = "Копирование в папку приложения…",
+                            progressPercent = 0
+                        )
+                    )
+                }
 
-            copyResult.fold(
-                onSuccess = { copiedInfo ->
-                    val installed = withContext(Dispatchers.IO) { llmManager.listInstalledModels() }
-                    _uiState.update {
-                        it.copy(
-                            installedModels = installed,
-                            modelRoleBadges = computeRoleBadges(installed),
-                            modelState = ModelState.Loading(
-                                fileName = copiedInfo.displayName,
-                                statusMessage = appContext.getString(R.string.subtitle_loading_model),
-                                progressPercent = null
-                            )
-                        )
-                    }
-                    initializeLoadedModel(copiedInfo.path, copiedInfo.displayName)
-                },
-                onFailure = { err ->
-                    isModelSwitching = false
-                    _uiState.update {
-                        it.copy(
-                            modelState = ModelState.Error(
-                                message = err.localizedMessage ?: "Ошибка копирования модели",
-                                lastFileName = displayName
-                            ),
-                            userNotice = "Не удалось скопировать $displayName",
-                            isErrorNotice = true
-                        )
+                val copyResult = llmManager.copyUriToAppStorage(uri) { copied, total ->
+                    val pct = if (total > 0L) ((copied * 100L) / total).toInt().coerceIn(0, 100) else null
+                    _uiState.update { state ->
+                        val current = state.modelState
+                        if (current is ModelState.Loading && current.fileName == displayName) {
+                            state.copy(modelState = current.copy(progressPercent = pct))
+                        } else state
                     }
                 }
-            )
+
+                copyResult.fold(
+                    onSuccess = { copiedInfo ->
+                        val installed = withContext(Dispatchers.IO) { llmManager.listInstalledModels() }
+                        _uiState.update {
+                            it.copy(
+                                installedModels = installed,
+                                modelRoleBadges = computeRoleBadges(installed),
+                                modelState = ModelState.Loading(
+                                    fileName = copiedInfo.displayName,
+                                    statusMessage = appContext.getString(R.string.subtitle_loading_model),
+                                    progressPercent = null
+                                )
+                            )
+                        }
+                        initializeLoadedModel(copiedInfo.path, copiedInfo.displayName)
+                    },
+                    onFailure = { err ->
+                        isModelSwitching = false
+                        _uiState.update {
+                            it.copy(
+                                modelState = ModelState.Error(
+                                    message = err.localizedMessage ?: "Ошибка копирования модели",
+                                    lastFileName = displayName
+                                ),
+                                userNotice = "Не удалось скопировать $displayName",
+                                isErrorNotice = true
+                            )
+                        }
+                    }
+                )
             } catch (c: CancellationException) {
                 isModelSwitching = false
                 throw c
@@ -766,9 +807,9 @@ class ChatViewModel(
                     it.copy(
                         modelState = ModelState.Error(
                             message = e.localizedMessage ?: "Ошибка копирования модели",
-                            lastFileName = displayName
+                            lastFileName = ""
                         ),
-                        userNotice = "Не удалось скопировать $displayName",
+                        userNotice = "Не удалось скопировать модель",
                         isErrorNotice = true
                     )
                 }
@@ -779,7 +820,10 @@ class ChatViewModel(
     fun loadModelByPath(rawPath: String, displayNameOverride: String? = null) {
         val cleanPath = rawPath.trim()
         if (cleanPath.isEmpty()) return
-        if (_uiState.value.modelState is ModelState.Loading || isModelSwitching) return
+        if (_uiState.value.modelState is ModelState.Loading || isModelSwitching) {
+            showNotice("Дождитесь завершения переключения модели.", isError = false)
+            return
+        }
         if (llmManager.isReady() && llmManager.getLoadedModelPath() == File(cleanPath).absolutePath) {
             return
         }
@@ -800,28 +844,31 @@ class ChatViewModel(
             return
         }
 
+        isModelSwitching = true
         viewModelScope.launch {
-            prepareForModelSwitch()
-            if (alreadyInAppDir) {
-                _uiState.update {
-                    it.copy(
-                        modelState = ModelState.Loading(
-                            fileName = displayName,
-                            statusMessage = appContext.getString(R.string.subtitle_loading_model)
+            try {
+                if (alreadyInAppDir) {
+                    _uiState.update {
+                        it.copy(
+                            modelState = ModelState.Loading(
+                                fileName = displayName,
+                                statusMessage = appContext.getString(R.string.subtitle_loading_model)
+                            )
                         )
-                    )
-                }
-                initializeLoadedModel(cleanPath, displayName)
-            } else {
-                _uiState.update {
-                    it.copy(
-                        modelState = ModelState.Loading(
-                            fileName = displayName,
-                            statusMessage = "Копирование в папку приложения…",
-                            progressPercent = 0
+                    }
+                    prepareForModelSwitch()
+                    initializeLoadedModel(cleanPath, displayName)
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            modelState = ModelState.Loading(
+                                fileName = displayName,
+                                statusMessage = "Копирование в папку приложения…",
+                                progressPercent = 0
+                            )
                         )
-                    )
-                }
+                    }
+                    prepareForModelSwitch()
                 try {
                     val copyResult = llmManager.copyFileToAppStorage(File(cleanPath)) { copied, total ->
                         val pct = if (total > 0L) ((copied * 100L) / total).toInt().coerceIn(0, 100) else null
@@ -877,6 +924,22 @@ class ChatViewModel(
                             isErrorNotice = true
                         )
                     }
+                    }
+                }
+            } catch (c: CancellationException) {
+                isModelSwitching = false
+                throw c
+            } catch (e: Exception) {
+                isModelSwitching = false
+                _uiState.update {
+                    it.copy(
+                        modelState = ModelState.Error(
+                            message = e.localizedMessage ?: "Ошибка переключения модели",
+                            lastFileName = displayName
+                        ),
+                        userNotice = "Не удалось переключить на $displayName",
+                        isErrorNotice = true
+                    )
                 }
             }
         }
@@ -890,16 +953,26 @@ class ChatViewModel(
         isModelSwitching = true
         thinkingDebounceJob?.cancel()
         thinkingDebounceJob = null
+        diaryWorker.requestInterruptForModelSwitch()
+        val jobToStop = generationJob
+        generationJob = null
+        val wasActivelyGenerating = _uiState.value.isGenerating || jobToStop?.isActive == true
         val cancelledJobId = activeGenerationId.takeIf { it > 0L }
         activeGenerationId = 0L
         activeGenerationChatId = null
-        llmManager.cancelGeneration(
-            caller = "ChatViewModel.prepareForModelSwitch",
-            reason = "model_switch",
-            jobId = cancelledJobId
+        DiagnosticsLogStore.info(
+            "ModelSwitch",
+            "prepareForModelSwitch: activeGen=$wasActivelyGenerating engineBusy=${llmManager.isEngineBusy()}"
         )
-        generationJob?.cancel()
-        generationJob?.join()
+        if (wasActivelyGenerating) {
+            llmManager.cancelGeneration(
+                caller = "ChatViewModel.prepareForModelSwitch",
+                reason = "model_switch",
+                jobId = cancelledJobId
+            )
+            jobToStop?.cancel()
+            withTimeoutOrNull(2_500L) { jobToStop?.join() }
+        }
         _uiState.update {
             it.copy(
                 isGenerating = false,
@@ -928,10 +1001,13 @@ class ChatViewModel(
         val roleBadges = computeRoleBadges(installed)
         result.fold(
             onSuccess = { savedInfo ->
-                val isGemma4 = Gemma4ModelDetector.isGemma4(savedInfo.displayName) ||
-                    Gemma4ModelDetector.isGemma4(savedInfo.path)
+                val discoveredThinking = llmManager.getDiscoveredThinkingModelPaths()
+                val loadedProfile = ModelProfileResolver.resolve(savedInfo.displayName, savedInfo.sizeBytes)
+                val supportsThinking = loadedProfile.supportsThinkingToggle ||
+                    ThinkingModelDetector.supportsThinking(savedInfo.displayName, discoveredThinking) ||
+                    ThinkingModelDetector.supportsThinking(savedInfo.path, discoveredThinking)
                 val persistedThinking = prefs.getBoolean(KEY_THINKING_ENABLED, false)
-                val effectiveThinking = isGemma4 && persistedThinking
+                val effectiveThinking = supportsThinking && persistedThinking
                 // Синхронизируем без сброса Session и лишнего лога переключения
                 llmManager.syncThinkingForLoadedModel(effectiveThinking)
                 val activeBackend = llmManager.getActiveBackendName()
@@ -939,13 +1015,16 @@ class ChatViewModel(
                 val requestedMaxTokens = llmManager.getLastRequestedMaxNumTokens()
                 val actualMaxTokens = llmManager.getEffectiveMaxNumTokens()
                 val contextFallbackReason = llmManager.getLastContextFallbackReason()
+                val contextFallbackIsProfileCap = llmManager.isLastContextFallbackProfileCap()
                 val hasContextFallback = !contextFallbackReason.isNullOrBlank()
+                val savedMaxTokensPref = llmManager.getMaxNumTokensPreference()
                 _uiState.update {
                     it.copy(
                         installedModels = installed,
                         modelRoleBadges = roleBadges,
                         thinkingEnabled = effectiveThinking,
-                        maxNumTokensPreference = actualMaxTokens,
+                        discoveredThinkingModelPaths = discoveredThinking,
+                        maxNumTokensPreference = savedMaxTokensPref,
                         requestedMaxNumTokens = requestedMaxTokens,
                         activeMaxNumTokens = actualMaxTokens,
                         contextFallbackReason = contextFallbackReason,
@@ -959,6 +1038,8 @@ class ChatViewModel(
                         userNotice = when {
                             hasContextFallback && activeFallback ->
                                 "Размер контекста $requestedMaxTokens не подошёл — включён $actualMaxTokens (процессор)"
+                            hasContextFallback && contextFallbackIsProfileCap ->
+                                "Окно ограничено профилем модели: $actualMaxTokens (выбрано $requestedMaxTokens)"
                             hasContextFallback ->
                                 "Размер контекста $requestedMaxTokens не подошёл — включён $actualMaxTokens"
                             activeFallback ->
@@ -969,6 +1050,7 @@ class ChatViewModel(
                         isErrorNotice = false
                     )
                 }
+                diaryWorker.clearModelSwitchInterrupt()
                 drainPendingConsolidations()
             },
             onFailure = { error ->
@@ -1195,6 +1277,8 @@ class ChatViewModel(
                         thinkingText = savedThinking
                     )
                     chatWriteMutex.withLock {
+                        // Не записываем устаревший частичный ответ, если пользователь уже запустил новую генерацию
+                        if (activeGenerationId != 0L) return@withLock
                         val latestOnDisk = withContext(Dispatchers.IO) { chatStore.readMessages(targetChatId) }
                         val base = if (latestOnDisk.size >= historySnapshot.size) latestOnDisk else historySnapshot
                         val updated = base + assistantMsg
@@ -1222,15 +1306,21 @@ class ChatViewModel(
         val attachments = currentState.pendingAttachments
         if (text.isEmpty() && attachments.isEmpty()) return
 
+        if (isModelSwitching) {
+            showNotice("Дождитесь завершения переключения модели.", isError = false)
+            return
+        }
         if (!currentState.canSend || generationJob?.isActive == true) {
             if (currentState.modelState !is ModelState.Ready) {
                 showNotice(appContext.getString(R.string.input_placeholder_no_model), isError = true)
             }
             return
         }
+        diaryWorker.requestInterruptForForeground()
 
         val targetChatId = currentState.activeChatId
         val diaryEnabled = currentState.activeDiaryEnabled
+        val remindersEnabled = currentState.activeRemindersEnabled
         val readType = currentState.activeReadType
         val rolePrompt = currentState.activeRolePrompt
         val attachmentNames = attachments.map { it.fileName }
@@ -1290,10 +1380,6 @@ class ChatViewModel(
                     PreparedMemoryBlock("", emptyList(), 0, 0, fromCache = true, prepTimeMs = 0L)
                 }
 
-                val remindersEnabled = _uiState.value.chats
-                    .firstOrNull { it.id == targetChatId }
-                    ?.remindersEnabled ?: true
-
                 // Ленивый доступ к календарю:
                 // 1) Читаем ReminderRepository СТРОГО по явному запросу просмотра планов/напоминаний
                 val shouldReadReminders = remindersEnabled && ReminderIntentRouter.shouldReadReminders(text)
@@ -1308,7 +1394,7 @@ class ChatViewModel(
                 val intentMatched = remindersEnabled && ReminderIntentRouter.shouldInjectReminderInstructions(text)
 
                 // Этап 2 (на Dispatchers.Default): статичный системный промпт + привязка к файлам (+ дата/инструкция при интенте)
-                val systemInstruction = withContext(Dispatchers.Default) {
+                val systemInstructionPair = withContext(Dispatchers.Default) {
                     val activeFileNames = if (attachmentNames.isNotEmpty()) {
                         attachmentNames
                     } else {
@@ -1332,14 +1418,41 @@ class ChatViewModel(
                                 (explicitTargetHint?.let { " hint='$it'" } ?: "")
                         )
                     }
-                    diaryStorage.buildChatSystemInstruction(
+                    val activeReady = currentState.modelState as? ModelState.Ready
+                    val activeProfile = ModelProfileResolver.resolve(
+                        modelNameOrPath = activeReady?.fileName ?: activeReady?.filePath,
+                        sizeBytes = activeReady?.fileSizeBytes ?: 0L
+                    )
+                    val supportsThinkingForModel = activeProfile.supportsThinkingToggle ||
+                        ThinkingModelDetector.supportsThinking(activeReady?.fileName, currentState.discoveredThinkingModelPaths) ||
+                        ThinkingModelDetector.supportsThinking(activeReady?.filePath, currentState.discoveredThinkingModelPaths)
+                    val appendNoThinkHint = activeProfile.prefersNoThinkDirective && !currentState.thinkingEnabled
+                    val preferDirectAnswerHint = supportsThinkingForModel &&
+                        !activeProfile.supportsThinkingConfig &&
+                        !activeProfile.prefersNoThinkDirective &&
+                        !currentState.thinkingEnabled
+                    val built = diaryStorage.buildChatSystemInstruction(
                         rolePrompt = rolePrompt,
                         attachedFileNames = activeFileNames,
                         currentDateTimePrompt = nowPrompt,
                         includeReminderInstructions = intentMatched,
-                        explicitTargetDateTimeHint = explicitTargetHint
+                        explicitTargetDateTimeHint = explicitTargetHint,
+                        includeDiaryInstructions = diaryEnabled,
+                        promptProfile = activeProfile.promptProfile,
+                        appendNoThinkHint = appendNoThinkHint,
+                        preferDirectAnswerHint = preferDirectAnswerHint
                     )
+                    built to activeProfile
                 }
+                val (systemInstruction, activeModelProfile) = systemInstructionPair
+                DiagnosticsLogStore.info(
+                    "Prompt",
+                    "sysFlags diaryEnabled=$diaryEnabled remindersEnabled=$remindersEnabled " +
+                        "intentMatched=$intentMatched hasDiaryBlock=${systemInstruction.contains("[ПАМЯТЬ]")} " +
+                        "hasReminderBlock=${systemInstruction.contains(DiaryStorage.REMINDER_ACTION_MARKER)} " +
+                        "profile=${activeModelProfile.displayLabel} promptProfile=${activeModelProfile.promptProfile.name} " +
+                        "sysLen=${systemInstruction.length}"
+                )
                 val baseUserQuery = if (text.isNotBlank()) {
                     text
                 } else {
@@ -1358,6 +1471,8 @@ class ChatViewModel(
                     memoryBlock = preparedMemory.memoryText,
                     attachments = attachments,
                     userQuery = effectiveUserQuery,
+                    includeDiaryInstructions = diaryEnabled,
+                    remindersEnabled = remindersEnabled,
                     onProgress = { progress ->
                         _uiState.update { state ->
                             if (activeGenerationId == myGenerationId && state.activeChatId == targetChatId && state.isGenerating) {
@@ -1561,11 +1676,13 @@ class ChatViewModel(
                             nextPersistedCount = updatedCount
                             saveMessagesSinceUpdate(targetChatId, nextPersistedCount)
                         }
+                        val updatedDiscoveredThinking = llmManager.getDiscoveredThinkingModelPaths()
                         _uiState.update { state ->
                             val isStillActive = state.activeChatId == targetChatId
                             state.copy(
                                 chats = refreshedIndex.chats,
                                 modelRoleBadges = updatedBadges,
+                                discoveredThinkingModelPaths = updatedDiscoveredThinking,
                                 messages = if (isStillActive) updatedMessages else state.messages,
                                 isGenerating = false,
                                 streamingResponseText = "",
@@ -2167,6 +2284,19 @@ class ChatViewModel(
             if (reminderRepository.delete(id)) {
                 reminderScheduler.cancel(id)
                 showNotice(appContext.getString(R.string.reminder_deleted_notice), isError = false)
+            }
+        }
+    }
+
+    fun deleteInactiveReminders() {
+        viewModelScope.launch {
+            val removedIds = reminderRepository.deleteInactive()
+            if (removedIds.isNotEmpty()) {
+                removedIds.forEach { reminderScheduler.cancel(it) }
+                showNotice(
+                    appContext.getString(R.string.reminders_inactive_deleted_notice, removedIds.size),
+                    isError = false
+                )
             }
         }
     }

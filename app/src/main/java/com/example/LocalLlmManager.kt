@@ -15,14 +15,18 @@ import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.Message
+import com.google.ai.edge.litertlm.RepetitionPenaltyConfig
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -34,6 +38,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Роли задач для маршрутизации локального инференса (позволяет в будущем
@@ -193,6 +200,8 @@ interface LocalLlmEngine {
 
     fun getActiveEffectiveThinking(): Boolean = isThinkingEnabled()
 
+    fun shouldSkipDiaryRetry(): Boolean = false
+
     fun releaseReusableSession() = Unit
 
     suspend fun generateCallForTaskWithSession(
@@ -242,6 +251,39 @@ interface LocalLlmEngine {
         reuseSessionGroup = reuseSessionGroup,
         onPartialText = onPartialText
     )
+
+    suspend fun generateCallForTaskWithTurns(
+        role: LlmTaskRole,
+        systemInstruction: String,
+        userMessage: String,
+        historyTurns: List<ChatTurn> = emptyList(),
+        memoryContext: String = "",
+        fallbackUserMessage: String? = null,
+        temperature: Double = 0.7,
+        topK: Int = 40,
+        topP: Double = 0.9,
+        maxOutputTokens: Int? = null,
+        forceRecreateSession: Boolean = false,
+        reuseSessionGroup: String? = null,
+        onPartialThinking: suspend (String) -> Unit = {},
+        onPartialText: suspend (String) -> Unit = {}
+    ): LlmCallResult = generateCallForTaskWithThinking(
+        role = role,
+        systemInstruction = if (memoryContext.isNotBlank()) {
+            "$systemInstruction\n\nФакты из памяти:\n$memoryContext"
+        } else {
+            systemInstruction
+        },
+        userMessage = fallbackUserMessage ?: userMessage,
+        temperature = temperature,
+        topK = topK,
+        topP = topP,
+        maxOutputTokens = maxOutputTokens,
+        forceRecreateSession = forceRecreateSession,
+        reuseSessionGroup = reuseSessionGroup,
+        onPartialThinking = onPartialThinking,
+        onPartialText = onPartialText
+    )
 }
 
 /**
@@ -261,7 +303,16 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
 
     @Volatile private var engine: Engine? = null
     @Volatile private var loadedModelPath: String? = null
+    @Volatile private var loadedModelProfile: ModelProfile? = null
     private val perfStatsByPath = java.util.concurrent.ConcurrentHashMap<String, ModelPerfStats>()
+    private val inlineSystemFallbackPaths = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val noInitialMessagesFallbackPaths = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val noRepetitionPenaltyFallbackPaths = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val noExtraContextFallbackPaths = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val discoveredThinkingPaths: MutableSet<String> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<String>().apply {
+            prefs.getStringSet(KEY_DISCOVERED_THINKING_MODELS, emptySet())?.let { addAll(it) }
+        }
     @Volatile private var activeConversation: Conversation? = null
     @Volatile private var activeSessionKey: String? = null
     @Volatile private var activeSessionUsedTokens: Int = 0
@@ -271,7 +322,8 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
     @Volatile private var loadedWithMaxNumTokens: Int = TokenEstimator.MAX_CONTEXT_TOKENS
     @Volatile private var lastRequestedMaxNumTokens: Int = TokenEstimator.MAX_CONTEXT_TOKENS
     @Volatile private var lastContextFallbackReason: String? = null
-    @Volatile private var requestedBackendName: String = LlmBackendPreference.AUTO.label
+    @Volatile private var lastContextFallbackIsProfileCap: Boolean = false
+    @Volatile private var requestedBackendName: String = LlmBackendPreference.CPU.label
     @Volatile private var actualBackendName: String = BACKEND_CPU
     @Volatile private var isBackendFallback: Boolean = false
     @Volatile private var lastGpuFallbackReason: String? = null
@@ -279,10 +331,13 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
     @Volatile private var lastEngineLoadTimeMs: Long = 0L
     @Volatile private var pendingFreshLoad: Boolean = false
     @Volatile private var cancelRequested: Boolean = false
+    @Volatile private var isDecodingActive: Boolean = false
     @Volatile private var isClosed: Boolean = false
     @Volatile private var pendingSessionReset: Boolean = false
     @Volatile private var activeStreamBuffer: StreamingUiBuffer? = null
     private val cancelGuard = CancelProcessGuard()
+
+    private class LoopGuardAbortException : CancellationException("loop_guard")
 
     /**
      * Снимок текущего незавершённого буфера стриминга (используется при нажатии «Стоп»,
@@ -293,8 +348,10 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
 
     fun getLoadedModelPath(): String? = loadedModelPath
 
+    fun getLoadedModelProfile(): ModelProfile? = loadedModelProfile
+
     fun getBackendPreference(): LlmBackendPreference =
-        LlmBackendPreference.fromId(prefs.getString(KEY_BACKEND_PREFERENCE, LlmBackendPreference.AUTO.id))
+        LlmBackendPreference.fromId(prefs.getString(KEY_BACKEND_PREFERENCE, LlmBackendPreference.CPU.id))
 
     fun setBackendPreference(preference: LlmBackendPreference) {
         prefs.edit().putString(KEY_BACKEND_PREFERENCE, preference.id).apply()
@@ -328,7 +385,19 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
 
     fun getLastContextFallbackReason(): String? = lastContextFallbackReason
 
+    fun isLastContextFallbackProfileCap(): Boolean = lastContextFallbackIsProfileCap
+
     override fun getActiveEffectiveThinking(): Boolean = isThinkingEnabled()
+
+    override fun shouldSkipDiaryRetry(): Boolean {
+        val path = loadedModelPath ?: return false
+        val profile = loadedModelProfile ?: ModelProfileResolver.resolve(path)
+        if (profile.family == ModelFamily.DEEPSEEK_R1) return true
+        val lower = path.substringAfterLast('/').lowercase()
+        return lower.contains("0.5b") || lower.contains("0_5b") ||
+            lower.contains("0.6b") || lower.contains("0_6b") ||
+            lower.contains("0.8b") || lower.contains("0_8b")
+    }
 
     fun getActiveBackendName(): String = if (isReady()) actualBackendName else ""
 
@@ -338,13 +407,39 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
 
     fun getLastNpuStatus(): String = lastNpuStatus
 
+    fun getDiscoveredThinkingModelPaths(): Set<String> = discoveredThinkingPaths.toSet()
+
+    private fun isThinkingSupportedPath(modelPath: String?): Boolean {
+        if (modelPath.isNullOrBlank()) return false
+        val profile = if (modelPath == loadedModelPath) {
+            loadedModelProfile ?: ModelProfileResolver.resolve(modelPath)
+        } else {
+            ModelProfileResolver.resolve(modelPath)
+        }
+        return profile.supportsThinkingToggle ||
+            ThinkingModelDetector.supportsThinking(modelPath, discoveredThinkingPaths)
+    }
+
+    private fun recordDiscoveredThinkingModel(modelPath: String?) {
+        if (modelPath.isNullOrBlank()) return
+        if (discoveredThinkingPaths.add(modelPath)) {
+            prefs.edit()
+                .putStringSet(KEY_DISCOVERED_THINKING_MODELS, HashSet(discoveredThinkingPaths))
+                .apply()
+            DiagnosticsLogStore.info(
+                DIAG_TAG,
+                "Обнаружена поддержка размышлений у модели ${DiagnosticsLogStore.shortenModelId(modelPath)} — кнопка размышлений включена"
+            )
+        }
+    }
+
     override fun isThinkingEnabled(): Boolean =
-        thinkingEnabled && Gemma4ModelDetector.isGemma4(loadedModelPath)
+        thinkingEnabled && isThinkingSupportedPath(loadedModelPath)
 
     override fun syncThinkingForLoadedModel(enabled: Boolean) {
         synchronized(nativeStateLock) {
             desiredThinkingEnabled = enabled
-            thinkingEnabled = enabled && Gemma4ModelDetector.isGemma4(loadedModelPath)
+            thinkingEnabled = enabled && isThinkingSupportedPath(loadedModelPath)
         }
     }
 
@@ -354,8 +449,8 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         val nextEffective: Boolean
         synchronized(nativeStateLock) {
             desiredThinkingEnabled = enabled
-            prevEffective = thinkingEnabled && Gemma4ModelDetector.isGemma4(loadedModelPath)
-            nextEffective = enabled && Gemma4ModelDetector.isGemma4(loadedModelPath)
+            prevEffective = thinkingEnabled && isThinkingSupportedPath(loadedModelPath)
+            nextEffective = enabled && isThinkingSupportedPath(loadedModelPath)
             thinkingEnabled = nextEffective
         }
         // Не сбрасываем Session во время загрузки/смены модели или если состояние не изменилось
@@ -363,7 +458,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
 
         DiagnosticsLogStore.info(
             DIAG_TAG,
-            "Режим Gemma 4 переключён: ${if (nextEffective) "thinking" else "simple"} — сброс активной Session"
+            "Режим размышлений переключён: ${if (nextEffective) "thinking" else "simple"} — сброс активной Session"
         )
         if (engineMutex.tryLock()) {
             val existing: Conversation?
@@ -503,10 +598,12 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
      * с освобождением ссылок до инициализации другой модели.
      */
     suspend fun unloadModel(): Boolean = withContext(Dispatchers.IO) {
-        cancelGeneration()
+        if (isDecodingActive) {
+            cancelGeneration(caller = "LocalLlmManager.unloadModel", reason = "unload_active_decode")
+        }
         engineMutex.withLock {
             val hadEngine = engine != null || activeConversation != null
-            closeInternal()
+            closeInternal(caller = "LocalLlmManager.unloadModel", reason = "model_switch_unload")
             if (hadEngine) {
                 System.gc()
             }
@@ -856,7 +953,9 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 }
                 val targetAbsPath = file.absolutePath
                 val backendPref = getBackendPreference()
-                val targetMaxNumTokens = getMaxNumTokensPreference()
+                val userMaxNumTokensPref = getMaxNumTokensPreference()
+                val profile = ModelProfileResolver.resolve(file.name, file.length())
+                val targetMaxNumTokens = profile.resolveInitialMaxNumTokens(userMaxNumTokensPref)
                 if (!forceReload &&
                     engine != null &&
                     loadedModelPath == targetAbsPath &&
@@ -887,137 +986,96 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 // Выделенная папка кеша LiteRT-LM (чтобы не конфликтовать со старыми версиями)
                 val cacheDir = File(context.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
                 val loadStartNs = System.nanoTime()
-                val requestedMaxNumTokens = targetMaxNumTokens
+                val requestedMaxNumTokens = userMaxNumTokensPref
                 var actualMaxNumTokens = targetMaxNumTokens
-                var contextFallbackReason: String? = null
+                val contextCapNote = if (targetMaxNumTokens < userMaxNumTokensPref) {
+                    "Окно ограничено профилем ${profile.displayLabel} (макс. ${profile.maxContextTokens})"
+                } else {
+                    null
+                }
+                var contextFallbackReason: String? = contextCapNote
+                var contextFallbackIsProfileCap = contextCapNote != null
                 requestedBackendName = backendPref.label
                 lastGpuFallbackReason = null
                 lastRequestedMaxNumTokens = requestedMaxNumTokens
-                lastContextFallbackReason = null
+                lastContextFallbackReason = contextCapNote
+                lastContextFallbackIsProfileCap = contextFallbackIsProfileCap
                 var resolvedBackendName = BACKEND_CPU
                 var fallbackUsed = false
                 var gpuFailureReason: String? = null
-
-                val heavyGpuBlock = ModelWeightClassifier.gpuBlockReason(
-                    path = targetAbsPath,
-                    fileName = file.name,
-                    sizeBytes = file.length()
-                )
+                val ladder = profile.buildFallbackLadder(targetMaxNumTokens)
 
                 val newEngine = when {
                     backendPref == LlmBackendPreference.CPU -> {
                         DiagnosticsLogStore.info(
                             DIAG_TAG,
-                            "Engine init: ${file.name} (backend=CPU, ${npuCheck.statusLine}, requestedMaxNumTokens=$requestedMaxNumTokens)"
+                            "Engine init: ${file.name} (profile=${profile.displayLabel}, promptProfile=${profile.promptProfile.name}, " +
+                                "backend=CPU, ctxCap=${profile.maxContextTokens}, " +
+                                "ladder=$ladder, userPref=$userMaxNumTokensPref, ${npuCheck.statusLine})"
                         )
-                        val (cpuEngine, effectiveTokens, fallbackReason) = initCpuWithFallback(
+                        val (cpuEngine, effectiveTokens, fallbackReason) = initBackendWithLadder(
                             modelPath = targetAbsPath,
                             fileName = file.name,
                             cacheDir = cacheDir,
-                            requestedMaxNumTokens = requestedMaxNumTokens
+                            backend = Backend.CPU(),
+                            backendLabel = BACKEND_CPU,
+                            ladder = ladder
                         )
                         actualMaxNumTokens = effectiveTokens
-                        if (fallbackReason != null) contextFallbackReason = fallbackReason
-                        cpuEngine
-                    }
-                    heavyGpuBlock != null -> {
-                        // Для тяжёлых моделей (например, gemma-4-12B-it) блокируем GPU до нативной инициализации
-                        fallbackUsed = true
-                        resolvedBackendName = BACKEND_CPU
-                        gpuFailureReason = heavyGpuBlock
-                        DiagnosticsLogStore.warn(
-                            DIAG_TAG,
-                            "Engine init: ${file.name} · $heavyGpuBlock · ${npuCheck.statusLine} · requestedMaxNumTokens=$requestedMaxNumTokens"
-                        )
-                        val (cpuEngine, effectiveTokens, fallbackReason) = initCpuWithFallback(
-                            modelPath = targetAbsPath,
-                            fileName = file.name,
-                            cacheDir = cacheDir,
-                            requestedMaxNumTokens = requestedMaxNumTokens
-                        )
-                        actualMaxNumTokens = effectiveTokens
-                        if (fallbackReason != null) contextFallbackReason = fallbackReason
+                        if (fallbackReason != null) {
+                            contextFallbackReason = fallbackReason
+                            contextFallbackIsProfileCap = false
+                        }
                         cpuEngine
                     }
                     else -> {
-                        // Без NPU-библиотек не тратим время на NPU-фолбэк: сразу запускаем выбранный GPU-режим
                         DiagnosticsLogStore.info(
                             DIAG_TAG,
-                            "Engine init: ${file.name} (requested=$requestedBackendName, target=GPU, ${npuCheck.statusLine}, requestedMaxNumTokens=$requestedMaxNumTokens)"
+                            "Engine init: ${file.name} (profile=${profile.displayLabel}, promptProfile=${profile.promptProfile.name}, " +
+                                "requested=$requestedBackendName, target=GPU, ctxCap=${profile.maxContextTokens}, " +
+                                "ladder=$ladder, userPref=$userMaxNumTokensPref, ${npuCheck.statusLine})"
                         )
                         try {
-                            val gpuEngine = buildAndInitializeEngine(targetAbsPath, cacheDir, Backend.GPU(), requestedMaxNumTokens)
+                            val (gpuEngine, effectiveTokens, fallbackReason) = initBackendWithLadder(
+                                modelPath = targetAbsPath,
+                                fileName = file.name,
+                                cacheDir = cacheDir,
+                                backend = Backend.GPU(),
+                                backendLabel = BACKEND_GPU,
+                                ladder = ladder
+                            )
                             resolvedBackendName = BACKEND_GPU
+                            actualMaxNumTokens = effectiveTokens
+                            if (fallbackReason != null) {
+                                contextFallbackReason = fallbackReason
+                                contextFallbackIsProfileCap = false
+                            }
                             gpuEngine
                         } catch (gpuError: Throwable) {
-                            if (gpuError is CancellationException) throw gpuError
+                            if (gpuError is CancellationException || gpuError is LinkageError) throw gpuError
+                            currentCoroutineContext().ensureActive()
                             val gpuErrMsg = formatInitError(gpuError)
-                            if (requestedMaxNumTokens > TokenEstimator.MAX_CONTEXT_TOKENS) {
-                                DiagnosticsLogStore.warn(
-                                    DIAG_TAG,
-                                    "GPU init failed for ${file.name} при requestedMaxNumTokens=$requestedMaxNumTokens ($gpuErrMsg) — " +
-                                        "безопасный откат на maxNumTokens=${TokenEstimator.MAX_CONTEXT_TOKENS} (GPU)"
-                                )
-                                delay(120L)
-                                try {
-                                    val gpu4096Engine = buildAndInitializeEngine(
-                                        targetAbsPath,
-                                        cacheDir,
-                                        Backend.GPU(),
-                                        TokenEstimator.MAX_CONTEXT_TOKENS
-                                    )
-                                    actualMaxNumTokens = TokenEstimator.MAX_CONTEXT_TOKENS
-                                    resolvedBackendName = BACKEND_GPU
-                                    contextFallbackReason =
-                                        "GPU init failed при maxNumTokens=$requestedMaxNumTokens: $gpuErrMsg — откат на ${TokenEstimator.MAX_CONTEXT_TOKENS}"
-                                    setMaxNumTokensPreference(TokenEstimator.MAX_CONTEXT_TOKENS)
-                                    DiagnosticsLogStore.warn(
-                                        DIAG_TAG,
-                                        "Context fallback applied: requestedMaxNumTokens=$requestedMaxNumTokens -> " +
-                                            "actualMaxNumTokens=$actualMaxNumTokens · contextFallbackReason=$contextFallbackReason"
-                                    )
-                                    gpu4096Engine
-                                } catch (gpu4096Error: Throwable) {
-                                    if (gpu4096Error is CancellationException) throw gpu4096Error
-                                    val gpu4096ErrMsg = formatInitError(gpu4096Error)
-                                    actualMaxNumTokens = TokenEstimator.MAX_CONTEXT_TOKENS
-                                    fallbackUsed = true
-                                    resolvedBackendName = BACKEND_CPU
-                                    gpuFailureReason = gpu4096ErrMsg
-                                    contextFallbackReason =
-                                        "GPU init failed при maxNumTokens=$requestedMaxNumTokens ($gpuErrMsg) и при " +
-                                            "${TokenEstimator.MAX_CONTEXT_TOKENS} ($gpu4096ErrMsg) — откат на ${TokenEstimator.MAX_CONTEXT_TOKENS} + CPU"
-                                    DiagnosticsLogStore.warn(
-                                        DIAG_TAG,
-                                        "GPU init failed for ${file.name} и на ${TokenEstimator.MAX_CONTEXT_TOKENS} — безопасный откат на CPU: " +
-                                            "contextFallbackReason=$contextFallbackReason"
-                                    )
-                                    delay(120L)
-                                    val cpuEngine = buildAndInitializeEngine(
-                                        targetAbsPath,
-                                        cacheDir,
-                                        Backend.CPU(),
-                                        TokenEstimator.MAX_CONTEXT_TOKENS
-                                    )
-                                    setMaxNumTokensPreference(TokenEstimator.MAX_CONTEXT_TOKENS)
-                                    cpuEngine
-                                }
-                            } else {
-                                gpuFailureReason = gpuErrMsg
-                                DiagnosticsLogStore.warn(
-                                    DIAG_TAG,
-                                    "GPU init failed for ${file.name} — безопасный откат на CPU: $gpuFailureReason"
-                                )
-                                delay(120L)
-                                fallbackUsed = true
-                                resolvedBackendName = BACKEND_CPU
-                                buildAndInitializeEngine(
-                                    targetAbsPath,
-                                    cacheDir,
-                                    Backend.CPU(),
-                                    TokenEstimator.MAX_CONTEXT_TOKENS
-                                )
-                            }
+                            gpuFailureReason = gpuErrMsg
+                            DiagnosticsLogStore.warn(
+                                DIAG_TAG,
+                                "GPU init failed for ${file.name} ($gpuErrMsg) — безопасный откат на CPU, ladder=$ladder"
+                            )
+                            delay(120L)
+                            currentCoroutineContext().ensureActive()
+                            fallbackUsed = true
+                            resolvedBackendName = BACKEND_CPU
+                            val (cpuEngine, effectiveTokens, cpuFallbackReason) = initBackendWithLadder(
+                                modelPath = targetAbsPath,
+                                fileName = file.name,
+                                cacheDir = cacheDir,
+                                backend = Backend.CPU(),
+                                backendLabel = BACKEND_CPU,
+                                ladder = ladder
+                            )
+                            actualMaxNumTokens = effectiveTokens
+                            contextFallbackIsProfileCap = false
+                            contextFallbackReason = cpuFallbackReason ?: "GPU init failed ($gpuErrMsg) — откат на $effectiveTokens + CPU"
+                            cpuEngine
                         }
                     }
                 }
@@ -1026,22 +1084,25 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 synchronized(nativeStateLock) {
                     engine = newEngine
                     loadedModelPath = targetAbsPath
+                    loadedModelProfile = profile
                     loadedWithBackendPref = backendPref
                     loadedWithMaxNumTokens = actualMaxNumTokens
                     lastRequestedMaxNumTokens = requestedMaxNumTokens
                     lastContextFallbackReason = contextFallbackReason
+                    lastContextFallbackIsProfileCap = contextFallbackIsProfileCap
                     actualBackendName = resolvedBackendName
                     isBackendFallback = fallbackUsed
                     lastGpuFallbackReason = gpuFailureReason
                     lastEngineLoadTimeMs = loadElapsedMs
                     pendingFreshLoad = true
-                    thinkingEnabled = desiredThinkingEnabled && Gemma4ModelDetector.isGemma4(targetAbsPath)
+                    thinkingEnabled = desiredThinkingEnabled && (profile.supportsThinkingToggle || isThinkingSupportedPath(targetAbsPath))
                 }
                 DiagnosticsLogStore.info(
                     DIAG_TAG,
-                    "Engine ready: ${file.name} · actualPrimaryBackend=$actualBackendName" +
+                    "Engine ready: ${file.name} · profile=${profile.displayLabel} · promptProfile=${profile.promptProfile.name} · " +
+                        "actualPrimaryBackend=$actualBackendName" +
                         (if (isBackendFallback) " (fallback)" else "") +
-                        " · requestedMaxNumTokens=$requestedMaxNumTokens · actualMaxNumTokens=$actualMaxNumTokens" +
+                        " · userPref=$requestedMaxNumTokens · actualMaxNumTokens=$actualMaxNumTokens · ctxCap=${profile.maxContextTokens}" +
                         (if (!contextFallbackReason.isNullOrBlank()) " · contextFallbackReason=$contextFallbackReason" else "") +
                         " · ${npuCheck.statusLine} · loadTimeMs=$loadElapsedMs"
                 )
@@ -1067,6 +1128,9 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 Result.failure(
                     Exception("Эта модель не поддерживается на текущем устройстве. Подробности доступны в «Диагностике».")
                 )
+            } catch (c: CancellationException) {
+                closeInternal()
+                throw c
             } catch (e: Exception) {
                 closeInternal()
                 val rawMessage = e.localizedMessage ?: e.javaClass.simpleName
@@ -1094,26 +1158,73 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         return if (code != null) "$raw (Status Code $code)" else raw
     }
 
-    private fun buildAndInitializeEngine(
+    private suspend fun buildAndInitializeEngineWithTimeout(
         modelPath: String,
         cacheDir: File,
         backend: Backend,
-        maxNumTokens: Int
+        maxNumTokens: Int,
+        timeoutMs: Long = INIT_TIMEOUT_MS
     ): Engine {
-        val engineConfig = EngineConfig(
-            modelPath = modelPath,
-            backend = backend,
-            cacheDir = cacheDir.absolutePath,
-            maxNumTokens = maxNumTokens
-        )
-        val candidate = Engine(engineConfig)
-        return try {
-            candidate.initialize()
-            candidate
-        } catch (t: Throwable) {
-            runCatching { candidate.close() }
-            throw t
+        val deferred = CompletableDeferred<Result<Engine>>()
+        val abandoned = AtomicBoolean(false)
+        val worker = Thread({
+            var candidate: Engine? = null
+            try {
+                val engineConfig = EngineConfig(
+                    modelPath = modelPath,
+                    backend = backend,
+                    cacheDir = cacheDir.absolutePath,
+                    maxNumTokens = maxNumTokens
+                )
+                candidate = Engine(engineConfig)
+                candidate.initialize()
+                if (abandoned.get()) {
+                    // Таймаут уже сработал — аккуратно закрываем только после выхода из initialize()
+                    runCatching { candidate.close() }
+                } else {
+                    deferred.complete(Result.success(candidate))
+                }
+            } catch (t: Throwable) {
+                runCatching { candidate?.close() }
+                if (!abandoned.get()) {
+                    deferred.complete(Result.failure(t))
+                }
+            }
+        }, "litertlm-init-${maxNumTokens}")
+        worker.isDaemon = true
+        worker.start()
+
+        val result = try {
+            withTimeoutOrNull(timeoutMs) { deferred.await() }
+        } catch (c: CancellationException) {
+            abandoned.set(true)
+            throw c
         }
+        if (result == null) {
+            abandoned.set(true)
+            throw IllegalStateException("Инициализация модели превысила таймаут (${timeoutMs / 1000} с) при maxNumTokens=$maxNumTokens")
+        }
+        return result.getOrThrow()
+    }
+
+    private fun isNonContextGpuError(errorMessage: String): Boolean {
+        val lower = errorMessage.lowercase()
+        val isMemoryOrCtx = lower.contains("oom") ||
+            lower.contains("out of memory") ||
+            lower.contains("bad_alloc") ||
+            lower.contains("max_num_tokens") ||
+            lower.contains("kv cache") ||
+            lower.contains("kv_cache") ||
+            lower.contains("context") ||
+            lower.contains("status code 8")
+        if (isMemoryOrCtx) return false
+        return lower.contains("opencl") ||
+            lower.contains("vulkan") ||
+            lower.contains("delegate") ||
+            lower.contains("shader") ||
+            lower.contains("unsupported") ||
+            lower.contains("таймаут") ||
+            lower.contains("timeout")
     }
 
     override fun cancelGeneration() {
@@ -1121,14 +1232,17 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
     }
 
     fun cancelGeneration(caller: String, reason: String, jobId: Long? = null) {
-        val conv = synchronized(nativeStateLock) {
+        val conv: Conversation?
+        val decodingNow: Boolean
+        synchronized(nativeStateLock) {
             cancelRequested = true
-            activeConversation
+            conv = activeConversation
+            decodingNow = isDecodingActive
         }
-        if (conv == null) {
+        if (conv == null || !decodingNow) {
             DiagnosticsLogStore.info(
                 DIAG_TAG,
-                "cancelGeneration queued (no active session yet) · caller=$caller · reason=$reason · jobId=${jobId ?: "none"}"
+                "cancelGeneration skipped native cancel (conv=${conv != null}, decoding=$decodingNow) · caller=$caller · reason=$reason · jobId=${jobId ?: "none"}"
             )
             return
         }
@@ -1157,42 +1271,64 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         }
     }
 
-    private suspend fun initCpuWithFallback(
+    private suspend fun initBackendWithLadder(
         modelPath: String,
         fileName: String,
         cacheDir: File,
-        requestedMaxNumTokens: Int
+        backend: Backend,
+        backendLabel: String,
+        ladder: List<Int>
     ): Triple<Engine, Int, String?> {
-        return try {
-            Triple(
-                buildAndInitializeEngine(modelPath, cacheDir, Backend.CPU(), requestedMaxNumTokens),
-                requestedMaxNumTokens,
-                null
-            )
-        } catch (cpuError: Throwable) {
-            if (cpuError is CancellationException ||
-                cpuError is LinkageError ||
-                requestedMaxNumTokens <= TokenEstimator.MAX_CONTEXT_TOKENS
-            ) {
-                throw cpuError
+        val candidates = ladder.distinct().sortedDescending().ifEmpty { listOf(TokenEstimator.MAX_CONTEXT_TOKENS) }
+        var lastError: Throwable? = null
+        var firstErrorMsg: String? = null
+        for ((idx, candidateTokens) in candidates.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            try {
+                val created = buildAndInitializeEngineWithTimeout(
+                    modelPath = modelPath,
+                    cacheDir = cacheDir,
+                    backend = backend,
+                    maxNumTokens = candidateTokens
+                )
+                val reason = if (idx > 0) {
+                    "$backendLabel init failed при maxNumTokens=${candidates.first()} ($firstErrorMsg) — откат на $candidateTokens"
+                } else {
+                    null
+                }
+                if (reason != null) {
+                    DiagnosticsLogStore.warn(
+                        DIAG_TAG,
+                        "Context fallback applied ($backendLabel): ${candidates.first()} -> $candidateTokens · $fileName · $reason"
+                    )
+                }
+                return Triple(created, candidateTokens, reason)
+            } catch (err: Throwable) {
+                if (err is CancellationException || err is LinkageError) {
+                    throw err
+                }
+                lastError = err
+                val errMsg = formatInitError(err)
+                if (firstErrorMsg == null) {
+                    firstErrorMsg = errMsg
+                }
+                if (backendLabel == BACKEND_GPU && isNonContextGpuError(errMsg)) {
+                    DiagnosticsLogStore.warn(
+                        DIAG_TAG,
+                        "GPU init failed for $fileName с несовместимостью драйвера/таймаутом ($errMsg) — пропускаем оставшуюся лестницу GPU"
+                    )
+                    break
+                }
+                if (idx < candidates.lastIndex) {
+                    DiagnosticsLogStore.warn(
+                        DIAG_TAG,
+                        "$backendLabel init failed for $fileName при maxNumTokens=$candidateTokens ($errMsg) — пробуем ${candidates[idx + 1]}"
+                    )
+                    delay(120L)
+                }
             }
-            val cpuErrMsg = formatInitError(cpuError)
-            val fallbackTokens = TokenEstimator.MAX_CONTEXT_TOKENS
-            val fallbackReason =
-                "CPU init failed при maxNumTokens=$requestedMaxNumTokens: $cpuErrMsg — откат на $fallbackTokens"
-            setMaxNumTokensPreference(fallbackTokens)
-            DiagnosticsLogStore.warn(
-                DIAG_TAG,
-                "CPU init failed for $fileName с requestedMaxNumTokens=$requestedMaxNumTokens — " +
-                    "безопасный откат на actualMaxNumTokens=$fallbackTokens · contextFallbackReason=$fallbackReason"
-            )
-            delay(120L)
-            Triple(
-                buildAndInitializeEngine(modelPath, cacheDir, Backend.CPU(), fallbackTokens),
-                fallbackTokens,
-                fallbackReason
-            )
         }
+        throw lastError ?: IllegalStateException("$backendLabel init failed for $fileName")
     }
 
     /**
@@ -1211,6 +1347,9 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         allowThinking: Boolean = true,
         roleLabel: String = LlmTaskRole.CHAT_FINAL.name,
         enableStreamingFlush: Boolean = true,
+        historyTurns: List<ChatTurn> = emptyList(),
+        memoryContext: String = "",
+        fallbackUserMessage: String? = null,
         onPartialThinking: suspend (String) -> Unit = {},
         onPartialText: suspend (String) -> Unit = {}
     ): LlmCallResult = withContext(Dispatchers.IO) {
@@ -1224,29 +1363,109 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                     message = "Модель LiteRT-LM ещё не загружена"
                 )
 
-            val isGemma4 = Gemma4ModelDetector.isGemma4(loadedModelPath)
-            val effectiveThinking = isGemma4 && allowThinking && thinkingEnabled
+            val currentModelPath = loadedModelPath.orEmpty()
+            val modelProfile = loadedModelProfile ?: ModelProfileResolver.resolve(currentModelPath)
+            val isGemma4 = modelProfile.supportsThinkingConfig
+            val supportsThinkingToggle = modelProfile.supportsThinkingToggle || isThinkingSupportedPath(currentModelPath)
+            val effectiveThinking = supportsThinkingToggle && allowThinking && thinkingEnabled
+            val effectiveOutputThinking = effectiveThinking || (
+                modelProfile.family == ModelFamily.DEEPSEEK_R1 &&
+                    allowThinking &&
+                    roleLabel == LlmTaskRole.CHAT_FINAL.name
+                )
+            // Передаём extraContext(enable_thinking) только моделям, чьи шаблоны явно поддерживают этот флаг
+            var useExtraContextThinking = modelProfile.supportsExtraContextThinkingToggle &&
+                !noExtraContextFallbackPaths.contains(currentModelPath)
             val thinkingConfig = if (isGemma4) {
                 ThinkingConfig(enableThinking = effectiveThinking)
             } else {
                 null
             }
 
-            val promptBreakdown = withContext(Dispatchers.Default) {
-                TokenEstimator.estimatePromptBreakdown(systemInstruction, userMessage)
+            // При стандартных параметрах чата применяем рекомендованный профиль сэмплирования модели под активный режим
+            val useModelSampling = roleLabel == LlmTaskRole.CHAT_FINAL.name &&
+                temperature == 0.7 && topK == 40 && topP == 0.9
+            val effectiveTemperature = if (useModelSampling) {
+                if (effectiveThinking) modelProfile.thinkingTemperature else modelProfile.recommendedTemperature
+            } else {
+                temperature
             }
-            val estPromptTokens = promptBreakdown.estInputTokens
-            val requestSessionKey = if (reuseSessionGroup != null) {
-                "${loadedModelPath.orEmpty()}|$reuseSessionGroup|${sha256Hex(systemInstruction)}|$temperature|$topK|$topP|$effectiveThinking"
+            val effectiveTopK = if (useModelSampling) {
+                if (effectiveThinking) modelProfile.thinkingTopK else modelProfile.recommendedTopK
+            } else {
+                topK
+            }
+            val effectiveTopP = if (useModelSampling) {
+                if (effectiveThinking) modelProfile.thinkingTopP else modelProfile.recommendedTopP
+            } else {
+                topP
+            }
+
+            val fullSystemInstruction = buildString {
+                val baseSys = systemInstruction.trim()
+                if (baseSys.isNotEmpty()) append(baseSys)
+                val mem = memoryContext.trim()
+                if (mem.isNotEmpty()) {
+                    if (isNotEmpty()) append("\n\n")
+                    append("Факты из памяти:\n")
+                    append(mem)
+                }
+            }
+
+            // Нормализуем историю под строгий формат user -> model -> ... -> model (перед новым user-ходом)
+            var useInitialMessages = historyTurns.isNotEmpty() &&
+                !noInitialMessagesFallbackPaths.contains(currentModelPath)
+            val normalizedTurns = if (useInitialMessages) {
+                PromptBudgetAllocator.normalizeTurns(historyTurns).toMutableList()
+            } else {
+                mutableListOf()
+            }
+            val trailingUserPrefix = if (normalizedTurns.lastOrNull()?.isUser == true) {
+                normalizedTurns.removeAt(normalizedTurns.lastIndex).text
             } else {
                 null
             }
+            val effectiveCurrentUserTurn = buildString {
+                if (!trailingUserPrefix.isNullOrBlank()) {
+                    append(trailingUserPrefix)
+                    if (userMessage.isNotBlank()) append("\n\n")
+                }
+                append(userMessage.trim())
+            }.trim()
+
+            var useInlineSystem = fullSystemInstruction.isNotBlank() &&
+                (modelProfile.preferInlineSystemPrompt || inlineSystemFallbackPaths.contains(currentModelPath))
+            val hasInitialHistory = useInitialMessages && normalizedTurns.isNotEmpty()
+            val historyTextForBudget = normalizedTurns.joinToString("\n") { it.text }
+            val effectiveUserMessageForBudget = when {
+                hasInitialHistory && useInlineSystem -> "$fullSystemInstruction\n\n$historyTextForBudget\n$effectiveCurrentUserTurn"
+                hasInitialHistory -> "$historyTextForBudget\n$effectiveCurrentUserTurn"
+                useInlineSystem -> "$fullSystemInstruction\n\n${if (useInitialMessages) effectiveCurrentUserTurn else (fallbackUserMessage ?: userMessage)}"
+                useInitialMessages -> effectiveCurrentUserTurn
+                else -> fallbackUserMessage ?: userMessage
+            }
+
+            val promptBreakdown = withContext(Dispatchers.Default) {
+                TokenEstimator.estimatePromptBreakdown(
+                    systemInstruction = if (useInlineSystem) "" else fullSystemInstruction,
+                    userMessage = effectiveUserMessageForBudget
+                )
+            }
+            val estPromptTokens = promptBreakdown.estInputTokens
+            fun buildSessionKey(inlineSys: Boolean, extraThink: Boolean): String? =
+                if (reuseSessionGroup != null && !useInitialMessages) {
+                    "$currentModelPath|$reuseSessionGroup|${sha256Hex(fullSystemInstruction)}|$effectiveTemperature|$effectiveTopK|$effectiveTopP|$effectiveThinking|$inlineSys|$extraThink"
+                } else {
+                    null
+                }
+            val requestSessionKey = buildSessionKey(useInlineSystem, useExtraContextThinking)
 
             val activeMaxNumTokens = loadedWithMaxNumTokens
+            val safeTemplateTokens = TokenEstimator.effectiveSafetyTemplateTokens(activeMaxNumTokens)
             val projectedNewTurnTokens = maxOutputTokens ?: TokenEstimator.computeDynamicMaxOutputTokens(
                 maxNumTokens = activeMaxNumTokens,
                 estInputTokens = estPromptTokens,
-                thinkingEnabled = effectiveThinking
+                thinkingEnabled = effectiveOutputThinking
             )
             var conversation: Conversation? = null
             var reusedExisting = false
@@ -1260,7 +1479,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                     requestSessionKey != null &&
                     existing != null &&
                     activeSessionKey == requestSessionKey &&
-                    (activeSessionUsedTokens + estPromptTokens + projectedNewTurnTokens + TokenEstimator.SAFETY_TEMPLATE_TOKENS <= activeMaxNumTokens)
+                    (activeSessionUsedTokens + estPromptTokens + projectedNewTurnTokens + safeTemplateTokens <= activeMaxNumTokens)
 
                 if (canReuse) {
                     conversation = existing
@@ -1282,9 +1501,9 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
             val dynamicMaxOut = TokenEstimator.computeDynamicMaxOutputTokens(
                 maxNumTokens = activeMaxNumTokens,
                 estInputTokens = effectiveInputTokens,
-                thinkingEnabled = effectiveThinking
+                thinkingEnabled = effectiveOutputThinking
             )
-            val maxSafeOutput = (activeMaxNumTokens - effectiveInputTokens - TokenEstimator.SAFETY_TEMPLATE_TOKENS)
+            val maxSafeOutput = (activeMaxNumTokens - effectiveInputTokens - safeTemplateTokens)
                 .coerceAtLeast(64)
             val effectiveMaxOutput = if (maxOutputTokens == null) {
                 minOf(dynamicMaxOut, maxSafeOutput)
@@ -1306,7 +1525,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
             val reqMaxNumTokensSnapshot = lastRequestedMaxNumTokens
             val contextFallbackReasonSnapshot = lastContextFallbackReason
             val npuStatusSnapshot = lastNpuStatus
-            val thinkingForRecord: Boolean? = if (isGemma4) effectiveThinking else null
+            val thinkingForRecord: Boolean? = if (supportsThinkingToggle) effectiveThinking else null
             val (callLoadTimeMs, isLoadTimeCached) = synchronized(nativeStateLock) {
                 val fresh = pendingFreshLoad
                 pendingFreshLoad = false
@@ -1424,29 +1643,188 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 }
             }
 
+            var initialMessagesFallbackUsed = false
             try {
                 val currentConversation = conversation ?: run {
-                    val conversationConfig = ConversationConfig(
-                        systemInstruction = Contents.of(systemInstruction),
-                        samplerConfig = SamplerConfig(
-                            topK = topK,
-                            topP = topP,
-                            temperature = temperature
+                    fun buildNativeInitialMessages(inlineSys: Boolean, includeInitial: Boolean): List<Message> {
+                        if (!includeInitial || normalizedTurns.isEmpty()) return emptyList()
+                        return normalizedTurns.mapIndexed { index, turn ->
+                            val text = if (inlineSys && index == 0 && turn.isUser && fullSystemInstruction.isNotBlank()) {
+                                "$fullSystemInstruction\n\n${turn.text}"
+                            } else {
+                                turn.text
+                            }
+                            if (turn.isUser) Message.user(text) else Message.model(text)
+                        }
+                    }
+
+                    fun buildConfig(
+                        includeSystemRole: Boolean,
+                        includeInitial: Boolean,
+                        includeExtraContext: Boolean
+                    ): ConversationConfig = ConversationConfig(
+                        systemInstruction = if (includeSystemRole && fullSystemInstruction.isNotBlank()) {
+                            Contents.of(fullSystemInstruction)
+                        } else {
+                            null
+                        },
+                        initialMessages = buildNativeInitialMessages(
+                            inlineSys = !includeSystemRole,
+                            includeInitial = includeInitial
                         ),
-                        thinkingConfig = thinkingConfig
+                        samplerConfig = SamplerConfig(
+                            topK = effectiveTopK,
+                            topP = effectiveTopP,
+                            temperature = effectiveTemperature
+                        ),
+                        thinkingConfig = thinkingConfig,
+                        extraContext = if (includeExtraContext) {
+                            mapOf("enable_thinking" to effectiveThinking)
+                        } else {
+                            emptyMap()
+                        }
                     )
-                    activeEngine.createConversation(conversationConfig).also { created ->
+
+                    fun createWithSystemAndHistoryFallbacks(includeExtraContext: Boolean): Conversation {
+                        return try {
+                            activeEngine.createConversation(
+                                buildConfig(
+                                    includeSystemRole = !useInlineSystem,
+                                    includeInitial = useInitialMessages,
+                                    includeExtraContext = includeExtraContext
+                                )
+                            )
+                        } catch (convErr: Throwable) {
+                            if (convErr is CancellationException ||
+                                convErr is OutOfMemoryError ||
+                                convErr is LinkageError
+                            ) {
+                                throw convErr
+                            }
+                            if (!useInlineSystem && fullSystemInstruction.isNotBlank()) {
+                                useInlineSystem = true
+                                if (currentModelPath.isNotBlank()) {
+                                    inlineSystemFallbackPaths.add(currentModelPath)
+                                }
+                                DiagnosticsLogStore.warn(
+                                    DIAG_TAG,
+                                    "Model rejected systemInstruction for $activeModelId (${formatInitError(convErr)}) — " +
+                                        "переключение на inlineSystem"
+                                )
+                                try {
+                                    activeEngine.createConversation(
+                                        buildConfig(
+                                            includeSystemRole = false,
+                                            includeInitial = useInitialMessages,
+                                            includeExtraContext = includeExtraContext
+                                        )
+                                    )
+                                } catch (inlineErr: Throwable) {
+                                    if (inlineErr is CancellationException ||
+                                        inlineErr is OutOfMemoryError ||
+                                        inlineErr is LinkageError ||
+                                        !useInitialMessages
+                                    ) {
+                                        throw inlineErr
+                                    }
+                                    useInitialMessages = false
+                                    initialMessagesFallbackUsed = true
+                                    if (currentModelPath.isNotBlank()) {
+                                        noInitialMessagesFallbackPaths.add(currentModelPath)
+                                    }
+                                    DiagnosticsLogStore.warn(
+                                        DIAG_TAG,
+                                        "Model rejected initialMessages for $activeModelId (${formatInitError(inlineErr)}) — " +
+                                            "откат на одноходовый запрос"
+                                    )
+                                    activeEngine.createConversation(
+                                        buildConfig(
+                                            includeSystemRole = false,
+                                            includeInitial = false,
+                                            includeExtraContext = includeExtraContext
+                                        )
+                                    )
+                                }
+                            } else if (useInitialMessages) {
+                                useInitialMessages = false
+                                initialMessagesFallbackUsed = true
+                                if (currentModelPath.isNotBlank()) {
+                                    noInitialMessagesFallbackPaths.add(currentModelPath)
+                                }
+                                DiagnosticsLogStore.warn(
+                                    DIAG_TAG,
+                                    "Model rejected initialMessages for $activeModelId (${formatInitError(convErr)}) — " +
+                                        "откат на одноходовый запрос"
+                                )
+                                activeEngine.createConversation(
+                                    buildConfig(
+                                        includeSystemRole = !useInlineSystem,
+                                        includeInitial = false,
+                                        includeExtraContext = includeExtraContext
+                                    )
+                                )
+                            } else {
+                                throw convErr
+                            }
+                        }
+                    }
+
+                    val created = if (useExtraContextThinking) {
+                        try {
+                            activeEngine.createConversation(
+                                buildConfig(
+                                    includeSystemRole = !useInlineSystem,
+                                    includeInitial = useInitialMessages,
+                                    includeExtraContext = true
+                                )
+                            )
+                        } catch (extraErr: Throwable) {
+                            if (extraErr is CancellationException ||
+                                extraErr is OutOfMemoryError ||
+                                extraErr is LinkageError
+                            ) {
+                                throw extraErr
+                            }
+                            useExtraContextThinking = false
+                            if (currentModelPath.isNotBlank()) {
+                                noExtraContextFallbackPaths.add(currentModelPath)
+                            }
+                            DiagnosticsLogStore.warn(
+                                DIAG_TAG,
+                                "Model rejected extraContext(enable_thinking=$effectiveThinking) for $activeModelId (${formatInitError(extraErr)}) — " +
+                                    "повтор без extraContext"
+                            )
+                            createWithSystemAndHistoryFallbacks(includeExtraContext = false)
+                        }
+                    } else {
+                        createWithSystemAndHistoryFallbacks(includeExtraContext = false)
+                    }
+                    created.also { conv ->
                         synchronized(nativeStateLock) {
-                            activeConversation = created
-                            activeSessionKey = requestSessionKey
+                            activeConversation = conv
+                            activeSessionKey = buildSessionKey(useInlineSystem, useExtraContextThinking)
                             activeSessionUsedTokens = 0
+                        }
+                        val repPenaltyDiag = if (roleLabel == LlmTaskRole.CHAT_FINAL.name &&
+                            !noRepetitionPenaltyFallbackPaths.contains(currentModelPath)
+                        ) {
+                            modelProfile.repetitionPenalty.toString()
+                        } else {
+                            "off"
                         }
                         DiagnosticsLogStore.info(
                             DIAG_TAG,
-                            "Session created ($roleLabel): $activeModelId · sessionId=${System.identityHashCode(created)} · backend=$actBackend" +
+                            "Session created ($roleLabel): $activeModelId · profile=${modelProfile.displayLabel} · " +
+                                "promptProfile=${modelProfile.promptProfile.name} · inlineSystem=$useInlineSystem · " +
+                                "extraThinking=${if (useExtraContextThinking) effectiveThinking else "off"} · " +
+                                "historyTurns=${if (useInitialMessages) normalizedTurns.size else 0}" +
+                                (if (initialMessagesFallbackUsed) " (fallback)" else "") +
+                                " · repPenalty=$repPenaltyDiag · " +
+                                "sessionId=${System.identityHashCode(conv)} · backend=$actBackend" +
                                 (if (fallbackFlag) " (fallback)" else "") +
                                 " · renderMode=${renderMode.id} · flushIntervalMs=${flushInterval ?: -1}" +
                                 " · requestedMaxNumTokens=$reqMaxNumTokensSnapshot · actualMaxNumTokens=$activeMaxNumTokens" +
+                                " · temp=$effectiveTemperature · topK=$effectiveTopK · topP=$effectiveTopP" +
                                 " · sys=${promptBreakdown.systemPromptChars}ch (~${promptBreakdown.estSystemTokens}t)" +
                                 " · user=${promptBreakdown.userContextChars}ch (~${promptBreakdown.estUserContextTokens}t)" +
                                 " · estInput=${promptBreakdown.estInputTokens}t · effectiveMaxOut=$effectiveMaxOutput" +
@@ -1469,6 +1847,8 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                 conversation = currentConversation
 
                 var rawFinishReason: String? = null
+                var loopGuardRawText: String? = null
+                var loopGuardReason: String? = null
                 try {
                     coroutineScope {
                         // Режим отрисовки UI при стриминге (строго для UI-ответа CHAT_FINAL):
@@ -1487,47 +1867,233 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                             null
                         }
                         try {
-                            currentConversation.sendMessageAsync(
-                                text = userMessage,
-                                maxOutputToken = effectiveMaxOutput,
-                                thinkingConfig = thinkingConfig
-                            ).collect { chunk ->
-                                if (cancelRequested || !currentCoroutineContext().isActive || isClosed) {
-                                    invokeCancelProcessSafely(
-                                        conversation = currentConversation,
-                                        source = "streamCollect",
-                                        reason = when {
-                                            isClosed -> "manager_closed"
-                                            cancelRequested -> "cancel_requested"
-                                            else -> "coroutine_inactive"
+                            val hasInitialWithSys = useInitialMessages && normalizedTurns.isNotEmpty()
+                            val messageToSend = when {
+                                useInitialMessages && hasInitialWithSys -> effectiveCurrentUserTurn
+                                useInitialMessages && useInlineSystem && fullSystemInstruction.isNotBlank() ->
+                                    "$fullSystemInstruction\n\n$effectiveCurrentUserTurn"
+                                useInitialMessages -> effectiveCurrentUserTurn
+                                useInlineSystem && fullSystemInstruction.isNotBlank() ->
+                                    "$fullSystemInstruction\n\n${fallbackUserMessage ?: userMessage}"
+                                else -> fallbackUserMessage ?: userMessage
+                            }
+                            val repPenaltyConfig = if (roleLabel == LlmTaskRole.CHAT_FINAL.name &&
+                                !noRepetitionPenaltyFallbackPaths.contains(currentModelPath) &&
+                                modelProfile.repetitionPenalty > 1.0f
+                            ) {
+                                RepetitionPenaltyConfig(
+                                    repetitionPenalty = modelProfile.repetitionPenalty,
+                                    windowSize = 64
+                                )
+                            } else {
+                                null
+                            }
+                            val initialExtraContext: Map<String, Any> = if (useExtraContextThinking) {
+                                mapOf("enable_thinking" to effectiveThinking)
+                            } else {
+                                emptyMap()
+                            }
+                            val streamTimeoutReason = AtomicReference<String?>(null)
+                            suspend fun collectStream(
+                                repPenalty: RepetitionPenaltyConfig?,
+                                extraCtx: Map<String, Any>
+                            ) {
+                                val streamStartNs = System.nanoTime()
+                                val lastChunkNs = AtomicLong(0L)
+                                synchronized(nativeStateLock) {
+                                    isDecodingActive = true
+                                }
+                                try {
+                                    coroutineScope {
+                                        val collectorJob = launch {
+                                            currentConversation.sendMessageAsync(
+                                                text = messageToSend,
+                                                extraContext = extraCtx,
+                                                repetitionPenaltyConfig = repPenalty,
+                                                maxOutputToken = effectiveMaxOutput,
+                                                thinkingConfig = thinkingConfig
+                                            ).collect { chunk ->
+                                                if (cancelRequested || !currentCoroutineContext().isActive || isClosed) {
+                                                    invokeCancelProcessSafely(
+                                                        conversation = currentConversation,
+                                                        source = "streamCollect",
+                                                        reason = when {
+                                                            isClosed -> "manager_closed"
+                                                            cancelRequested -> "cancel_requested"
+                                                            else -> "coroutine_inactive"
+                                                        }
+                                                    )
+                                                    throw CancellationException("Generation cancelled")
+                                                }
+
+                                                lastChunkNs.set(System.nanoTime())
+                                                val chunkFinish = chunk.finishReason?.trim()
+                                                if (!chunkFinish.isNullOrEmpty()) {
+                                                    rawFinishReason = chunkFinish
+                                                }
+
+                                                val channelThoughtPiece = extractThoughtChannelText(chunk.channels)
+                                                val piece = chunk.toString()
+                                                if (channelThoughtPiece.isNotEmpty() || piece.isNotEmpty()) {
+                                                    if (firstTokenNs == 0L) {
+                                                        firstTokenNs = System.nanoTime()
+                                                    }
+                                                    chunkCount++
+                                                    // O(1) запись в потокобезопасный буфер без парсинга тегов и без обновления UI на каждый токен
+                                                    streamBuffer.append(
+                                                        rawPiece = piece,
+                                                        channelThoughtPiece = channelThoughtPiece
+                                                    )
+                                                    if (roleLabel == LlmTaskRole.CHAT_FINAL.name &&
+                                                        piece.isNotEmpty() &&
+                                                        (chunkCount % 3 == 0 || piece.contains('\n')) &&
+                                                        streamBuffer.totalRawLength() >= 20
+                                                    ) {
+                                                        val candidate = streamBuffer.snapshotFinal().rawText
+                                                        val loop = GenerationLoopGuard.detectLoop(candidate)
+                                                        if (loop != null) {
+                                                            loopGuardRawText = loop.truncatedRawText
+                                                            loopGuardReason = loop.reason
+                                                            DiagnosticsLogStore.warn(
+                                                                DIAG_TAG,
+                                                                "LoopGuard stopped repeating output ($activeModelId): reason=${loop.reason} · rawLen=${candidate.length} · keptLen=${loop.truncatedRawText.length}"
+                                                            )
+                                                            invokeCancelProcessSafely(
+                                                                conversation = currentConversation,
+                                                                source = "loopGuard",
+                                                                reason = loop.reason
+                                                            )
+                                                            throw LoopGuardAbortException()
+                                                        }
+                                                    }
+                                                    if (flushPerChunk) {
+                                                        flushBufferedUi(force = false)
+                                                    }
+                                                }
+                                            }
                                         }
-                                    )
-                                    throw CancellationException("Generation cancelled")
-                                }
-
-                                val chunkFinish = chunk.finishReason?.trim()
-                                if (!chunkFinish.isNullOrEmpty()) {
-                                    rawFinishReason = chunkFinish
-                                }
-
-                                val channelThoughtPiece = extractThoughtChannelText(chunk.channels)
-                                val piece = chunk.toString()
-                                if (channelThoughtPiece.isNotEmpty() || piece.isNotEmpty()) {
-                                    if (firstTokenNs == 0L) {
-                                        firstTokenNs = System.nanoTime()
+                                        val watchdogJob = launch(Dispatchers.Default) {
+                                            while (isActive && collectorJob.isActive) {
+                                                delay(STREAM_WATCHDOG_POLL_MS)
+                                                if (!collectorJob.isActive) break
+                                                if (cancelRequested || isClosed) {
+                                                    invokeCancelProcessSafely(
+                                                        conversation = currentConversation,
+                                                        source = "streamWatchdog",
+                                                        reason = if (isClosed) "manager_closed" else "cancel_requested"
+                                                    )
+                                                    collectorJob.cancel(CancellationException("Generation cancelled"))
+                                                    break
+                                                }
+                                                val nowNs = System.nanoTime()
+                                                val lastNs = lastChunkNs.get()
+                                                val elapsedSinceStartMs = (nowNs - streamStartNs) / 1_000_000L
+                                                val elapsedSinceChunkMs = if (lastNs > 0L) (nowNs - lastNs) / 1_000_000L else 0L
+                                                val timeoutMsg = when {
+                                                    lastNs == 0L && elapsedSinceStartMs >= STREAM_TTFT_TIMEOUT_MS ->
+                                                        "Превышено время ожидания первого ответа модели (${STREAM_TTFT_TIMEOUT_MS / 1000} с). Попробуйте более лёгкую модель или меньший контекст."
+                                                    lastNs > 0L && elapsedSinceChunkMs >= STREAM_STALL_TIMEOUT_MS ->
+                                                        "Модель перестала отвечать во время генерации (${STREAM_STALL_TIMEOUT_MS / 1000} с без новых токенов)."
+                                                    else -> null
+                                                }
+                                                if (timeoutMsg != null) {
+                                                    streamTimeoutReason.compareAndSet(null, timeoutMsg)
+                                                    DiagnosticsLogStore.warn(
+                                                        DIAG_TAG,
+                                                        "Stream watchdog timeout ($activeModelId): $timeoutMsg"
+                                                    )
+                                                    invokeCancelProcessSafely(
+                                                        conversation = currentConversation,
+                                                        source = "streamWatchdog",
+                                                        reason = "timeout"
+                                                    )
+                                                    collectorJob.cancel(CancellationException("stream_timeout"))
+                                                    break
+                                                }
+                                            }
+                                        }
+                                        try {
+                                            collectorJob.join()
+                                        } finally {
+                                            watchdogJob.cancel()
+                                        }
                                     }
-                                    chunkCount++
-                                    // O(1) запись в потокобезопасный буфер без парсинга тегов и без обновления UI на каждый токен
-                                    streamBuffer.append(
-                                        rawPiece = piece,
-                                        channelThoughtPiece = channelThoughtPiece
-                                    )
-                                    if (flushPerChunk) {
-                                        flushBufferedUi(force = false)
+                                    streamTimeoutReason.get()?.let { timeoutMsg ->
+                                        throw IllegalStateException(timeoutMsg)
+                                    }
+                                } finally {
+                                    synchronized(nativeStateLock) {
+                                        isDecodingActive = false
                                     }
                                 }
                             }
+                            try {
+                                collectStream(repPenaltyConfig, initialExtraContext)
+                            } catch (streamErr: Throwable) {
+                                if (streamErr is CancellationException ||
+                                    streamErr is OutOfMemoryError ||
+                                    streamErr is LinkageError ||
+                                    streamTimeoutReason.get() != null ||
+                                    (repPenaltyConfig == null && initialExtraContext.isEmpty()) ||
+                                    chunkCount > 0 ||
+                                    cancelRequested ||
+                                    isClosed
+                                ) {
+                                    throw streamErr
+                                }
+                                if (initialExtraContext.isNotEmpty()) {
+                                    useExtraContextThinking = false
+                                    if (currentModelPath.isNotBlank()) {
+                                        noExtraContextFallbackPaths.add(currentModelPath)
+                                    }
+                                    DiagnosticsLogStore.warn(
+                                        DIAG_TAG,
+                                        "Model rejected extraContext for $activeModelId (${formatInitError(streamErr)}) — повтор без него"
+                                    )
+                                    try {
+                                        collectStream(repPenaltyConfig, emptyMap())
+                                    } catch (retryErr: Throwable) {
+                                        if (retryErr is CancellationException ||
+                                            retryErr is OutOfMemoryError ||
+                                            retryErr is LinkageError ||
+                                            streamTimeoutReason.get() != null ||
+                                            repPenaltyConfig == null ||
+                                            chunkCount > 0 ||
+                                            cancelRequested ||
+                                            isClosed
+                                        ) {
+                                            throw retryErr
+                                        }
+                                        if (currentModelPath.isNotBlank()) {
+                                            noRepetitionPenaltyFallbackPaths.add(currentModelPath)
+                                        }
+                                        DiagnosticsLogStore.warn(
+                                            DIAG_TAG,
+                                            "Model rejected RepetitionPenaltyConfig for $activeModelId (${formatInitError(retryErr)}) — повтор без него"
+                                        )
+                                        collectStream(null, emptyMap())
+                                    }
+                                } else {
+                                    if (currentModelPath.isNotBlank()) {
+                                        noRepetitionPenaltyFallbackPaths.add(currentModelPath)
+                                    }
+                                    DiagnosticsLogStore.warn(
+                                        DIAG_TAG,
+                                        "Model rejected RepetitionPenaltyConfig for $activeModelId (${formatInitError(streamErr)}) — повтор без него"
+                                    )
+                                    collectStream(null, emptyMap())
+                                }
+                            }
+                        } catch (_: LoopGuardAbortException) {
+                            // Контролируемая остановка цикла: даём нативному воркеру секунду долей увидеть cancelProcess
+                            delay(40L)
+                            synchronized(nativeStateLock) {
+                                cancelRequested = false
+                            }
                         } finally {
+                            synchronized(nativeStateLock) {
+                                isDecodingActive = false
+                            }
                             if (flusherJob != null) {
                                 flusherJob.cancel()
                                 withTimeoutOrNull(250L) { flusherJob.join() }
@@ -1536,15 +2102,30 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                     }
                 } finally {
                     // Мгновенный финальный сброс буфера (при завершении, ошибке или отмене)
-                    if (effectiveStreamingFlush) {
+                    if (effectiveStreamingFlush && loopGuardRawText == null) {
                         runCatching { flushBufferedUi(force = true) }
                     }
                 }
 
                 val endNs = System.nanoTime()
                 val finalSnap = streamBuffer.snapshotFinal()
-                val rawTextUntouched = finalSnap.rawText
-                val rawLength = finalSnap.rawLength
+                var rawTextUntouched = loopGuardRawText ?: finalSnap.rawText
+                if (ThinkingModelDetector.outputContainsThinkingTags(rawTextUntouched, finalSnap.channelThought)) {
+                    recordDiscoveredThinkingModel(currentModelPath)
+                }
+                if (loopGuardRawText == null && roleLabel == LlmTaskRole.CHAT_FINAL.name) {
+                    val postLoop = GenerationLoopGuard.detectLoop(rawTextUntouched)
+                    if (postLoop != null) {
+                        loopGuardRawText = postLoop.truncatedRawText
+                        loopGuardReason = postLoop.reason
+                        rawTextUntouched = postLoop.truncatedRawText
+                        DiagnosticsLogStore.warn(
+                            DIAG_TAG,
+                            "LoopGuard trimmed post-stream loop ($activeModelId): reason=${postLoop.reason} · rawLen=${finalSnap.rawLength} · keptLen=${postLoop.truncatedRawText.length}"
+                        )
+                    }
+                }
+                val rawLength = rawTextUntouched.length
                 val hasReminderCandidate = ReminderActionParser.hasActionCandidate(rawTextUntouched)
                 val (finalThinking, answer, hasUnclosedThought, unclosedFallbackApplied) =
                     withContext(Dispatchers.Default) {
@@ -1564,11 +2145,20 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                             unclosedFallbackApplied = parsedFinal.unclosedFallbackApplied
                         )
                     }
+                if (loopGuardRawText != null && effectiveStreamingFlush) {
+                    runCatching { onPartialText(answer) }
+                }
+                val stoppedByLoopGuard = loopGuardRawText != null
                 val thoughtChars = finalThinking.length
                 val diagAnswerChars = if (unclosedFallbackApplied) 0 else answer.length
-                val hitOutputCap = chunkCount >= (effectiveMaxOutput - 2).coerceAtLeast(1)
+                val estGeneratedTokens = maxOf(
+                    chunkCount,
+                    if (rawTextUntouched.isEmpty()) 0 else TokenEstimator.estimateTokens(rawTextUntouched)
+                )
+                val hitOutputCap = estGeneratedTokens >= (effectiveMaxOutput - 4).coerceAtLeast(1)
                 val normalizedRawReason = rawFinishReason?.takeIf { it.isNotBlank() }
                 val finishReason = when {
+                    stoppedByLoopGuard -> "loop_guard:${loopGuardReason ?: "repeat"}"
                     cancelRequested || isClosed -> "cancelled"
                     !hasUnclosedThought && answer.isEmpty() && !hasReminderCandidate -> normalizedRawReason ?: "empty_eos"
                     hasUnclosedThought -> {
@@ -1591,10 +2181,10 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                     firstTokenNs = firstTokenNs,
                     endNs = endNs,
                     chunkCount = chunkCount,
-                    wasCancelled = cancelRequested || isClosed
+                    wasCancelled = !stoppedByLoopGuard && (cancelRequested || isClosed)
                 ).copy(thinkingText = finalThinking)
 
-                if (requestSessionKey != null && !cancelRequested && !isClosed && answer.isNotEmpty()) {
+                if (requestSessionKey != null && !stoppedByLoopGuard && !cancelRequested && !isClosed && answer.isNotEmpty()) {
                     keepConversationAlive = true
                     synchronized(nativeStateLock) {
                         if (activeConversation === currentConversation) {
@@ -1734,9 +2324,17 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
                         DIAG_TAG,
                         "Error ($roleLabel)${code?.let { " Status Code $it" } ?: ""}: $msg"
                     )
+                    val userMessageError = if (msg.contains("таймаут", ignoreCase = true) ||
+                        msg.contains("Превышено время ожидания", ignoreCase = true) ||
+                        msg.contains("перестала отвечать", ignoreCase = true)
+                    ) {
+                        msg
+                    } else {
+                        "Не удалось получить ответ от модели. Подробности доступны в «Диагностике»."
+                    }
                     LlmCallResult.Error(
                         code = code,
-                        message = "Не удалось получить ответ от модели. Подробности доступны в «Диагностике».",
+                        message = userMessageError,
                         cause = e
                     )
                 }
@@ -2009,6 +2607,43 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         )
     }
 
+    override suspend fun generateCallForTaskWithTurns(
+        role: LlmTaskRole,
+        systemInstruction: String,
+        userMessage: String,
+        historyTurns: List<ChatTurn>,
+        memoryContext: String,
+        fallbackUserMessage: String?,
+        temperature: Double,
+        topK: Int,
+        topP: Double,
+        maxOutputTokens: Int?,
+        forceRecreateSession: Boolean,
+        reuseSessionGroup: String?,
+        onPartialThinking: suspend (String) -> Unit,
+        onPartialText: suspend (String) -> Unit
+    ): LlmCallResult {
+        val effectiveTemp = effectiveTempForRole(role, temperature)
+        return generateCallWithMetrics(
+            systemInstruction = systemInstruction,
+            userMessage = userMessage,
+            temperature = effectiveTemp,
+            topK = topK,
+            topP = topP,
+            maxOutputTokens = maxOutputTokens,
+            forceRecreateSession = forceRecreateSession,
+            reuseSessionGroup = reuseSessionGroup,
+            allowThinking = role == LlmTaskRole.CHAT_FINAL,
+            roleLabel = role.name,
+            enableStreamingFlush = role == LlmTaskRole.CHAT_FINAL,
+            historyTurns = historyTurns,
+            memoryContext = memoryContext,
+            fallbackUserMessage = fallbackUserMessage,
+            onPartialThinking = onPartialThinking,
+            onPartialText = onPartialText
+        )
+    }
+
     override suspend fun generateCallForTask(
         role: LlmTaskRole,
         systemInstruction: String,
@@ -2104,6 +2739,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
             prevModel = loadedModelPath
             engine = null
             loadedModelPath = null
+            loadedModelProfile = null
             loadedWithBackendPref = null
             loadedWithMaxNumTokens = TokenEstimator.MAX_CONTEXT_TOKENS
             thinkingEnabled = false
@@ -2189,6 +2825,7 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         private const val KEY_BACKEND_PREFERENCE = "saved_backend_preference"
         private const val KEY_MAX_NUM_TOKENS = "saved_max_num_tokens"
         private const val KEY_STREAM_RENDER_MODE = "saved_stream_render_mode"
+        private const val KEY_DISCOVERED_THINKING_MODELS = "discovered_thinking_models"
         private const val MODELS_DIR_NAME = "models"
         private const val CACHE_DIR_NAME = "litertlm_cache"
         private const val LITERTLM_EXTENSION = ".litertlm"
@@ -2197,6 +2834,10 @@ class LocalLlmManager(private val context: Context) : LocalLlmEngine {
         private const val PROGRESS_STEP_BYTES = 16L * 1024L * 1024L
         private const val MIN_FREE_MARGIN_BYTES = 64L * 1024L * 1024L
         private const val FINGERPRINT_SAMPLE_BYTES = 64 * 1024
+        private const val INIT_TIMEOUT_MS = 90_000L
+        private const val STREAM_TTFT_TIMEOUT_MS = 120_000L
+        private const val STREAM_STALL_TIMEOUT_MS = 45_000L
+        private const val STREAM_WATCHDOG_POLL_MS = 500L
         private const val DIAG_TAG = "LiteRT-LM"
         private const val BACKEND_CPU = "CPU"
         private const val BACKEND_GPU = "GPU"

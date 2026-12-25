@@ -75,9 +75,45 @@ class DiaryBackgroundWorker(
         }
     }
 
+    @Volatile private var interruptedForModelSwitch: Boolean = false
+    @Volatile private var interruptedForForeground: Boolean = false
+
     private fun taskKey(chatId: String, readType: DiaryType): String = "$chatId:${readType.id}"
 
+    /**
+     * Прерывает ожидание и очищает отложенные задачи при смене модели,
+     * чтобы переключение модели не блокировалось фоновой консолидацией дневника.
+     */
+    fun requestInterruptForModelSwitch() {
+        interruptedForModelSwitch = true
+        val dropped = pendingFollowUpByKey.values.toList()
+        pendingFollowUpByKey.clear()
+        dropped.forEach { task ->
+            activeTaskKeys.remove(taskKey(task.chatId, task.readType))
+            task.onSkipped(task.chatId, "model_switch", task.isAuto)
+        }
+    }
+
+    /**
+     * Сигнализирует фоновому воркеру уступить ресурсы новому сообщению пользователя
+     * (не запуская новых вызовов консолидации и ретраев во время ответа в чате).
+     */
+    fun requestInterruptForForeground() {
+        interruptedForForeground = true
+    }
+
+    fun clearForegroundInterrupt() {
+        interruptedForForeground = false
+    }
+
+    fun clearModelSwitchInterrupt() {
+        interruptedForModelSwitch = false
+        interruptedForForeground = false
+    }
+
     fun enqueue(task: UpdateTask): Boolean {
+        interruptedForModelSwitch = false
+        interruptedForForeground = false
         val key = taskKey(task.chatId, task.readType)
         if (!activeTaskKeys.add(key)) {
             // Не теряем повторное обновление: сохраняем свежий снимок в очередь добора
@@ -109,7 +145,7 @@ class DiaryBackgroundWorker(
         // Ждём завершения активного ответа пользователю / Map-Reduce / загрузки модели,
         // чтобы никогда не конкурировать с тяжёлым передним планом за CPU/NPU и RAM.
         var waitTicks = 0
-        while (task.isForegroundBusy() && task.canProceed() && llmEngine.isReady()) {
+        while (!interruptedForModelSwitch && !interruptedForForeground && task.isForegroundBusy() && task.canProceed() && llmEngine.isReady()) {
             if (waitTicks >= MAX_WAIT_TICKS) {
                 // Не врываемся в занятый engineMutex: откладываем задачу с сохранением счётчика
                 task.onSkipped(task.chatId, "deferred_busy", task.isAuto)
@@ -118,8 +154,16 @@ class DiaryBackgroundWorker(
             delay(WAIT_POLL_MS)
             waitTicks++
         }
-        if (!task.canProceed()) {
-            task.onSkipped(task.chatId, "cancelled_while_waiting", task.isAuto)
+        if (interruptedForModelSwitch || interruptedForForeground || !task.canProceed()) {
+            task.onSkipped(
+                task.chatId,
+                when {
+                    interruptedForModelSwitch -> "model_switch"
+                    interruptedForForeground -> "deferred_busy"
+                    else -> "cancelled_while_waiting"
+                },
+                task.isAuto
+            )
             return
         }
         if (!llmEngine.isReady()) {
@@ -138,8 +182,8 @@ class DiaryBackgroundWorker(
             )
 
             // Повторная проверка перед захватом engineMutex (если пользователь успел отправить сообщение или начать смену модели)
-            if (task.isForegroundBusy()) {
-                task.onSkipped(task.chatId, "deferred_busy", task.isAuto)
+            if (interruptedForModelSwitch || interruptedForForeground || task.isForegroundBusy()) {
+                task.onSkipped(task.chatId, if (interruptedForModelSwitch) "model_switch" else "deferred_busy", task.isAuto)
                 return
             }
             if (!task.canProceed() || !llmEngine.isReady()) {
@@ -168,7 +212,14 @@ class DiaryBackgroundWorker(
                     var rawFinalText = gen.text
                     var finalMetrics = gen.metrics
 
-                    if (parsedResult.isFailure && task.canProceed() && llmEngine.isReady() && !task.isForegroundBusy()) {
+                    if (parsedResult.isFailure &&
+                        !interruptedForModelSwitch &&
+                        !interruptedForForeground &&
+                        !llmEngine.shouldSkipDiaryRetry() &&
+                        task.canProceed() &&
+                        llmEngine.isReady() &&
+                        !task.isForegroundBusy()
+                    ) {
                         usedRetry = true
                         val retryPrompt = diaryStorage.buildStrictJsonRetryPrompt(
                             invalidOutput = gen.text,

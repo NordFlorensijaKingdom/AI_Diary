@@ -304,6 +304,7 @@ class MainActivity : ComponentActivity() {
                         },
                         onToggleReminder = chatViewModel::toggleReminder,
                         onDeleteReminder = chatViewModel::deleteReminder,
+                        onDeleteInactiveReminders = chatViewModel::deleteInactiveReminders,
                         snackbarHostState = snackbarHostState
                     )
                 } else if (showSettings) {

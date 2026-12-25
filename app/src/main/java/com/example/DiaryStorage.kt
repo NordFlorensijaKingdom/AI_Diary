@@ -903,12 +903,21 @@ class DiaryStorage(context: Context) {
         attachedFileNames: List<String> = emptyList(),
         currentDateTimePrompt: String? = null,
         includeReminderInstructions: Boolean = false,
-        explicitTargetDateTimeHint: String? = null
+        explicitTargetDateTimeHint: String? = null,
+        includeDiaryInstructions: Boolean = true,
+        promptProfile: SystemPromptProfile = SystemPromptProfile.STANDARD,
+        appendNoThinkHint: Boolean = false,
+        preferDirectAnswerHint: Boolean = false
     ): String {
         val cleanRole = rolePrompt.trim()
+        val isCompact = promptProfile != SystemPromptProfile.STANDARD
         val fileHint = if (attachedFileNames.isNotEmpty()) {
-            val joined = attachedFileNames.distinct().take(5).joinToString(", ")
-            "\nАктивные файлы беседы: $joined. Фразы «что в файле?», «в файле», «этот документ», «в таблице» относятся к расшифрованному содержимому этих файлов."
+            val joined = attachedFileNames.distinct().take(if (isCompact) 3 else 5).joinToString(", ")
+            if (isCompact) {
+                "\nПрикреплённые файлы: $joined."
+            } else {
+                "\nПрикреплённые файлы: $joined. Вопросы про файл, документ или таблицу относятся к их расшифрованному тексту; не выводи метку [СВОДКА ПО ДОКУМЕНТУ]."
+            }
         } else {
             ""
         }
@@ -918,19 +927,47 @@ class DiaryStorage(context: Context) {
             ""
         }
         val reminderHint = if (includeReminderInstructions && !currentDateTimePrompt.isNullOrBlank()) {
-            "\n" + buildReminderInstructionBlock(currentDateTimePrompt, explicitTargetDateTimeHint)
+            val block = if (isCompact) {
+                buildCompactReminderInstructionBlock(currentDateTimePrompt, explicitTargetDateTimeHint)
+            } else {
+                buildReminderInstructionBlock(currentDateTimePrompt, explicitTargetDateTimeHint)
+            }
+            "\n$block"
         } else {
             ""
         }
-        return if (cleanRole.isNotEmpty()) {
-            """
-                $cleanRole
-                Отвечай на русском языке, используй аккуратный Markdown. Опирайся на контекст памяти, беседы и расшифрованный текст прикреплённых файлов.
-                Если пользователь спрашивает «что в файле?» или ссылается на «файл»/«документ», отвечай по прикреплённому расшифрованному файлу.
-                Никогда не выводи и не цитируй служебные метки [ПАМЯТЬ], [/ПАМЯТЬ], [СВОДКА ПО ДОКУМЕНТУ] или [#IDX] в ответе.$fileHint$dateHint$reminderHint
-            """.trimIndent()
+        val directHint = if (preferDirectAnswerHint && !appendNoThinkHint) {
+            "\nОтвечай сразу кратким итоговым ответом без длинных рассуждений."
         } else {
-            STATIC_SYSTEM_PROMPT + fileHint + dateHint + reminderHint
+            ""
+        }
+        val noThinkSuffix = if (appendNoThinkHint) "\n/no_think" else directHint
+        return if (cleanRole.isNotEmpty()) {
+            val languageRule = if (isCompact) {
+                "Отвечай по-русски, кратко и естественно."
+            } else {
+                "Отвечай на русском языке ясно, естественно и по делу."
+            }
+            val diaryRule = if (includeDiaryInstructions) {
+                if (isCompact) {
+                    " Учитывай факты памяти; не выводи [ПАМЯТЬ], [#IDX]."
+                } else {
+                    " Учитывай контекст памяти при его наличии; не выводи служебные метки [ПАМЯТЬ], [/ПАМЯТЬ] и [#IDX]."
+                }
+            } else {
+                ""
+            }
+            "$cleanRole\n$languageRule$diaryRule$fileHint$dateHint$reminderHint$noThinkSuffix"
+        } else {
+            val basePrompt = when (promptProfile) {
+                SystemPromptProfile.STANDARD ->
+                    if (includeDiaryInstructions) STATIC_SYSTEM_PROMPT else STATIC_SYSTEM_PROMPT_NO_DIARY
+                SystemPromptProfile.COMPACT ->
+                    if (includeDiaryInstructions) COMPACT_SYSTEM_PROMPT else COMPACT_SYSTEM_PROMPT_NO_DIARY
+                SystemPromptProfile.REASONING_COMPACT ->
+                    if (includeDiaryInstructions) REASONING_SYSTEM_PROMPT else REASONING_SYSTEM_PROMPT_NO_DIARY
+            }
+            basePrompt + fileHint + dateHint + reminderHint + noThinkSuffix
         }
     }
 
@@ -993,17 +1030,22 @@ class DiaryStorage(context: Context) {
         fun assemble(mem: String, hist: List<ChatMessage>, attach: String): String {
             val sb = StringBuilder()
             if (mem.isNotEmpty()) {
-                sb.appendLine("Контекст памяти (служебно, не цитируй эти строки и не выводи слово [ПАМЯТЬ] в ответе):")
+                sb.appendLine("Факты из памяти:")
                 sb.appendLine(mem)
                 sb.appendLine()
             }
             if (hist.isNotEmpty()) {
-                sb.appendLine("Контекст:")
+                sb.appendLine("Предыдущие сообщения:")
                 for (msg in hist) {
-                    val role = if (msg.sender == Sender.USER) "U" else "A"
-                    val cleanMsgText = ResponseSanitizer.sanitizeAssistantOutput(msg.text, isStreaming = false)
+                    val cleanMsgText = if (msg.sender == Sender.ASSISTANT) {
+                        ResponseSanitizer.sanitizeAssistantForHistory(msg.text)
+                    } else {
+                        msg.text.trim()
+                    }
+                    if (cleanMsgText.isEmpty() && msg.attachmentNames.isEmpty()) continue
+                    val role = if (msg.sender == Sender.USER) "Пользователь" else "Помощник"
                     val filesTag = if (msg.attachmentNames.isNotEmpty()) {
-                        "[Прикреплённый файл: ${msg.attachmentNames.joinToString(", ")}] "
+                        "[Файлы: ${msg.attachmentNames.joinToString(", ")}] "
                     } else ""
                     sb.appendLine("$role: $filesTag$cleanMsgText".trimEnd())
                 }
@@ -1012,16 +1054,18 @@ class DiaryStorage(context: Context) {
             if (attach.isNotEmpty()) {
                 val namesLabel = attachmentNames.distinct().take(6).joinToString(", ")
                 if (namesLabel.isNotEmpty()) {
-                    sb.appendLine("[ПРИКРЕПЛЁННЫЕ ФАЙЛЫ: $namesLabel]")
+                    sb.appendLine("Файлы ($namesLabel):")
                 } else {
-                    sb.appendLine("[ПРИКРЕПЛЁННЫЕ ФАЙЛЫ]")
+                    sb.appendLine("Файлы:")
                 }
-                sb.appendLine("Ниже приведён расшифрованный текст прикреплённого файла(ов). Когда пользователь пишет «в файле», «этот файл», «что в файле?» — он имеет в виду именно этот документ.")
                 sb.appendLine(attach)
-                sb.appendLine("[/ПРИКРЕПЛЁННЫЕ ФАЙЛЫ]")
                 sb.appendLine()
             }
-            sb.append("Запрос: $cleanRequest")
+            if (attach.isNotEmpty() || mem.isNotEmpty()) {
+                sb.append("Запрос: $cleanRequest")
+            } else {
+                sb.append(cleanRequest)
+            }
             return sb.toString().trim()
         }
 
@@ -1205,10 +1249,39 @@ class DiaryStorage(context: Context) {
                 "(допустимые recurrence: ONCE, DAILY, WEEKLY, MONTHLY, YEARLY; action: create, update, delete; для update/delete укажи id или matchTitle)."
         }
 
+        fun buildCompactReminderInstructionBlock(
+            currentDateTimePrompt: String,
+            explicitTargetDateTimeHint: String? = null
+        ): String {
+            val explicitHintPart = if (!explicitTargetDateTimeHint.isNullOrBlank()) {
+                " $explicitTargetDateTimeHint"
+            } else {
+                ""
+            }
+            return "$REMINDER_ACTION_MARKER Время: $currentDateTimePrompt. " +
+                """В конец ответа добавь тег: <reminder_action>{"action":"create","datetime":"YYYY-MM-DDTHH:mm","title":"...","note":"","recurrence":"ONCE"}</reminder_action> """ +
+                "datetime — локальное время (без UTC/Z).$explicitHintPart " +
+                "(action: create|update|delete; recurrence: ONCE|DAILY|WEEKLY|MONTHLY|YEARLY)."
+        }
+
         private const val STATIC_SYSTEM_PROMPT =
-            "Ты — точный локальный ассистент. Отвечай на русском языке, используй аккуратный Markdown. " +
-                "Опирайся на контекст памяти, беседы и расшифрованный текст прикреплённых файлов. " +
-                "Если пользователь спрашивает «что в файле?» или упоминает «файл»/«документ»/«таблицу», он имеет в виду прикреплённый расшифрованный документ. " +
-                "Никогда не выводи и не цитируй служебные метки [ПАМЯТЬ], [/ПАМЯТЬ], [СВОДКА ПО ДОКУМЕНТУ] или [#IDX] в ответе."
+            "Ты — дружелюбный и точный помощник. Отвечай на русском языке естественно и по делу, при необходимости используй Markdown. " +
+                "Учитывай переданный контекст памяти и беседы; не выводи служебные метки [ПАМЯТЬ], [/ПАМЯТЬ], [#IDX]."
+
+        private const val STATIC_SYSTEM_PROMPT_NO_DIARY =
+            "Ты — дружелюбный и точный помощник. Отвечай на русском языке естественно и по делу, при необходимости используй Markdown."
+
+        private const val COMPACT_SYSTEM_PROMPT =
+            "Ты помощник. Отвечай по-русски кратко и естественно. " +
+                "Учитывай память при наличии; не выводи [ПАМЯТЬ], [#IDX]."
+
+        private const val COMPACT_SYSTEM_PROMPT_NO_DIARY =
+            "Ты помощник. Отвечай по-русски кратко и естественно."
+
+        private const val REASONING_SYSTEM_PROMPT =
+            "Отвечай по-русски точно и по делу. Учитывай память; не выводи [ПАМЯТЬ], [#IDX]."
+
+        private const val REASONING_SYSTEM_PROMPT_NO_DIARY =
+            "Отвечай по-русски точно и по делу."
     }
 }

@@ -28,6 +28,8 @@ class ReminderRepository(private val rootDir: File) {
     private val readCounter = AtomicLong(0L)
     @Volatile
     private var loadedFromDisk = false
+    @Volatile
+    private var lastPrimaryReadCorrupt = false
 
     private val _reminders = MutableStateFlow<List<ReminderItem>>(emptyList())
     val remindersFlow: StateFlow<List<ReminderItem>> = _reminders.asStateFlow()
@@ -88,6 +90,18 @@ class ReminderRepository(private val rootDir: File) {
                 persistInternal(current.sortedBy { it.triggerAtMillis })
             }
             removed
+        }
+    }
+
+    suspend fun deleteInactive(): List<String> = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            val current = ensureLoadedInternal()
+            val removedIds = current.filter { !it.isEnabled }.map { it.id }
+            if (removedIds.isNotEmpty()) {
+                val remaining = current.filter { it.isEnabled }.sortedBy { it.triggerAtMillis }
+                persistInternal(remaining)
+            }
+            removedIds
         }
     }
 
@@ -171,10 +185,11 @@ class ReminderRepository(private val rootDir: File) {
             rootDir.mkdirs()
         }
         val json = serializeReminders(items)
-        if (dataFile.exists() && dataFile.length() > 0L) {
+        if (!lastPrimaryReadCorrupt && dataFile.exists() && dataFile.length() > 0L) {
             runCatching { dataFile.copyTo(backupFile, overwrite = true) }
         }
         writeAtomicTextFile(dataFile, json)
+        lastPrimaryReadCorrupt = false
         loadedFromDisk = true
         _reminders.value = items
     }
@@ -189,7 +204,13 @@ class ReminderRepository(private val rootDir: File) {
                     )
                 }
                 .getOrNull()
-            if (primary != null) return primary.sortedBy { it.triggerAtMillis }
+            if (primary != null) {
+                lastPrimaryReadCorrupt = false
+                return primary.sortedBy { it.triggerAtMillis }
+            }
+            lastPrimaryReadCorrupt = true
+        } else {
+            lastPrimaryReadCorrupt = false
         }
         if (backupFile.exists()) {
             val restored = runCatching { deserializeReminders(backupFile.readText(Charsets.UTF_8)) }

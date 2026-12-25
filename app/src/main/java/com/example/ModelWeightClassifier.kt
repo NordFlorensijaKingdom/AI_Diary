@@ -60,7 +60,7 @@ data class ModelRoutingPlan(
 object ModelWeightClassifier {
 
     private val paramBillionsRegex = Regex(
-        """(?<![a-z0-9])e?(\d+(?:\.\d+)?)\s*b(?![a-z0-9])""",
+        """(?<![a-z0-9])e?(\d+(?:[._]\d+)?)\s*b(?![a-z0-9])""",
         RegexOption.IGNORE_CASE
     )
     private val quantRegex = Regex(
@@ -236,6 +236,10 @@ object ModelWeightClassifier {
         sizeBytes: Long = 0L
     ): String? {
         val baseName = fileName.ifBlank { path.substringAfterLast('/').substringAfterLast('\\') }
+        // Сборки с явным суффиксом _gpu / gpu_composite предназначены для GPU-бэкенда (когда пользователь выбирает GPU или при откате с CPU).
+        if (ModelProfileResolver.isGpuBuildName(baseName)) {
+            return null
+        }
         val paramsB = parseEstimatedParamsB(baseName)
         return when {
             heavyModelNameRegex.containsMatchIn(baseName) ->
@@ -263,7 +267,7 @@ object ModelWeightClassifier {
 
     private fun parseEstimatedParamsB(fileName: String): Double? {
         val match = paramBillionsRegex.find(fileName) ?: return null
-        return match.groupValues[1].toDoubleOrNull()
+        return match.groupValues[1].replace('_', '.').toDoubleOrNull()
     }
 
     private fun parseQuantBits(fileName: String): Int? {

@@ -148,8 +148,11 @@
     <string name="settings_backend_active_label">Активно: %1$s</string>
     <string name="settings_backend_active_fallback">Активно: %1$s (резерв)</string>
     <string name="settings_max_tokens_title">Размер контекста</string>
-    <string name="settings_max_tokens_subtitle">По умолчанию 4096. Увеличение до 6144 или 8192 даёт больше места для длинной переписки и размышлений.</string>
+    <string name="settings_max_tokens_subtitle">Шаг 256: от 512 для лёгких моделей (например, Qwen 2.5 0.5B) до 8192. По умолчанию 4096.</string>
     <string name="settings_max_tokens_warning">Значения выше 4096 требуют больше памяти и могут замедлить начало ответа. При нехватке памяти включится 4096.</string>
+    <string name="settings_max_tokens_light_hint">Компактное окно подходит для сверхлёгких моделей (Qwen 2.5 0.5B, SmolLM2) и экономии памяти.</string>
+    <string name="settings_max_tokens_apply">Применить (%1$d)</string>
+    <string name="settings_max_tokens_reset">Сбросить</string>
     <string name="settings_max_tokens_reloading">Перезагрузка модели (контекст %1$d)…</string>
     <string name="settings_stream_render_title">Отрисовка ответа</string>
     <string name="settings_stream_render_subtitle">Как часто обновлять экран во время генерации. Применяется сразу без перезагрузки модели.</string>
@@ -215,7 +218,11 @@
     <string name="settings_notif_request_permission">Разрешить</string>
     <string name="calendar_delete_title">Удалить напоминание?</string>
     <string name="calendar_delete_body">Напоминание «%1$s» будет удалено.</string>
+    <string name="calendar_delete_inactive_button">Удалить неактивные</string>
+    <string name="calendar_delete_inactive_title">Удалить неактивные?</string>
+    <string name="calendar_delete_inactive_body">Будут удалены все отключённые напоминания (%1$d шт.). Это действие нельзя отменить.</string>
     <string name="reminder_deleted_notice">Напоминание удалено</string>
+    <string name="reminders_inactive_deleted_notice">Удалено неактивных напоминаний: %1$d</string>
     <string name="reminders_channel_name">Напоминания AI Diary</string>
     <string name="reminders_channel_description">Локальные напоминания и события из календаря</string>
     <string name="cd_prev_month">Предыдущий месяц</string>

@@ -30,6 +30,10 @@ object TokenEstimator {
         FINAL
     }
 
+    const val MIN_CONTEXT_TOKENS = 512
+    const val MAX_ALLOWED_CONTEXT_TOKENS = 8192
+    const val CONTEXT_TOKENS_STEP = 256
+    val CONTEXT_TOKEN_PRESETS: List<Int> = listOf(512, 1024, 2048, 4096, 6144, 8192)
     val MAX_NUM_TOKENS_OPTIONS: List<Int> = listOf(4096, 6144, 8192)
 
     val maxDirectInputTokens: Int
@@ -42,12 +46,27 @@ object TokenEstimator {
         get() = MAX_CONTEXT_TOKENS - REDUCE_RESERVE_OUTPUT_TOKENS - SAFETY_TEMPLATE_TOKENS
 
     /**
-     * Возвращает только поддерживаемое окно контекста из [MAX_NUM_TOKENS_OPTIONS].
-     * Для любых неизвестных или некорректных значений выполняется безопасный фоллбек на [MAX_CONTEXT_TOKENS] (4096).
+     * Нормализует размер контекста в допустимом диапазоне [MIN_CONTEXT_TOKENS]..[MAX_ALLOWED_CONTEXT_TOKENS]
+     * с шагом [CONTEXT_TOKENS_STEP] (256). Значения вне диапазона сбрасываются на [MAX_CONTEXT_TOKENS] (4096).
      */
-    fun normalizeMaxNumTokens(raw: Int): Int = when (raw) {
-        in MAX_NUM_TOKENS_OPTIONS -> raw
-        else -> MAX_CONTEXT_TOKENS
+    fun normalizeMaxNumTokens(raw: Int): Int {
+        if (raw !in MIN_CONTEXT_TOKENS..MAX_ALLOWED_CONTEXT_TOKENS) {
+            return MAX_CONTEXT_TOKENS
+        }
+        val offset = raw - MIN_CONTEXT_TOKENS
+        val roundedSteps = ((offset + (CONTEXT_TOKENS_STEP / 2)) / CONTEXT_TOKENS_STEP)
+        return (MIN_CONTEXT_TOKENS + roundedSteps * CONTEXT_TOKENS_STEP)
+            .coerceIn(MIN_CONTEXT_TOKENS, MAX_ALLOWED_CONTEXT_TOKENS)
+    }
+
+    /**
+     * Сдвигает текущее значение контекста на заданное число шагов [CONTEXT_TOKENS_STEP],
+     * ограничивая результат диапазоном [MIN_CONTEXT_TOKENS]..[MAX_ALLOWED_CONTEXT_TOKENS].
+     */
+    fun stepContextTokens(current: Int, deltaSteps: Int): Int {
+        val base = normalizeMaxNumTokens(current)
+        return (base + deltaSteps * CONTEXT_TOKENS_STEP)
+            .coerceIn(MIN_CONTEXT_TOKENS, MAX_ALLOWED_CONTEXT_TOKENS)
     }
 
     fun frameOverheadTokens(stage: PromptStage): Int = when (stage) {
@@ -63,29 +82,85 @@ object TokenEstimator {
         thinkingEnabled: Boolean,
         safetyMarginTokens: Int = SAFETY_MARGIN_TOKENS
     ): Int {
-        val remainingBudget = (maxNumTokens - estInputTokens - safetyMarginTokens)
-            .coerceAtLeast(MIN_DYNAMIC_OUTPUT_TOKENS)
+        val safeSafetyMargin = if (maxNumTokens < 3072) {
+            minOf(safetyMarginTokens, (maxNumTokens * 0.12).toInt().coerceAtLeast(64))
+        } else {
+            safetyMarginTokens
+        }
+        val minOutputFloor = if (maxNumTokens < 3072) {
+            minOf(MIN_DYNAMIC_OUTPUT_TOKENS, (maxNumTokens * 0.15).toInt().coerceAtLeast(96))
+        } else {
+            MIN_DYNAMIC_OUTPUT_TOKENS
+        }
+        val remainingBudget = (maxNumTokens - estInputTokens - safeSafetyMargin)
+            .coerceAtLeast(minOutputFloor)
         val modeCap = if (thinkingEnabled) THINKING_MAX_OUTPUT_CAP else SIMPLE_MAX_OUTPUT_CAP
-        return minOf(modeCap, remainingBudget)
+        val ctxCap = if (maxNumTokens < 3072) {
+            (maxNumTokens * 0.40).toInt().coerceAtLeast(minOutputFloor)
+        } else {
+            modeCap
+        }
+        return minOf(modeCap, ctxCap, remainingBudget)
+    }
+
+    /**
+     * Пропорционально ограничивает резерв под ответ для моделей с малым окном контекста (1024–2048).
+     */
+    fun effectiveReserveOutputTokens(
+        maxNumTokens: Int,
+        requestedReserve: Int
+    ): Int {
+        val safeReserve = requestedReserve.coerceAtLeast(64)
+        return if (maxNumTokens < 3072) {
+            minOf(safeReserve, (maxNumTokens * 0.30).toInt().coerceAtLeast(160))
+        } else {
+            safeReserve
+        }
+    }
+
+    /**
+     * Безопасный служебный запас шаблона для данного размера контекста.
+     */
+    fun effectiveSafetyTemplateTokens(maxNumTokens: Int): Int =
+        if (maxNumTokens < 3072) {
+            minOf(SAFETY_TEMPLATE_TOKENS, (maxNumTokens * 0.10).toInt().coerceAtLeast(64))
+        } else {
+            SAFETY_TEMPLATE_TOKENS
+        }
+
+    private fun computeInputBudget(
+        maxNumTokens: Int,
+        reserveOutputTokens: Int
+    ): Int {
+        val safeReserve = effectiveReserveOutputTokens(maxNumTokens, reserveOutputTokens)
+        val safeTemplate = effectiveSafetyTemplateTokens(maxNumTokens)
+        val rawBudget = (maxNumTokens - safeReserve - safeTemplate).coerceAtLeast(0)
+        val minFloor = if (maxNumTokens < 3072) {
+            (maxNumTokens * 0.40).toInt().coerceAtLeast(192)
+        } else {
+            600
+        }
+        val hardCeiling = (maxNumTokens - safeTemplate - 64).coerceAtLeast(128)
+        return rawBudget.coerceAtLeast(minFloor).coerceAtMost(hardCeiling)
     }
 
     @JvmOverloads
     fun maxDirectInputTokensFor(
         maxNumTokens: Int,
         reserveOutputTokens: Int = DEFAULT_RESERVE_OUTPUT_TOKENS
-    ): Int = (maxNumTokens - reserveOutputTokens - SAFETY_TEMPLATE_TOKENS).coerceAtLeast(600)
+    ): Int = computeInputBudget(maxNumTokens, reserveOutputTokens)
 
     @JvmOverloads
     fun maxMapInputTokensForReserve(
         reserveOutputTokens: Int,
         maxNumTokens: Int = MAX_CONTEXT_TOKENS
-    ): Int = (maxNumTokens - reserveOutputTokens - SAFETY_TEMPLATE_TOKENS).coerceAtLeast(600)
+    ): Int = computeInputBudget(maxNumTokens, reserveOutputTokens)
 
     @JvmOverloads
     fun maxReduceInputTokensFor(
         maxNumTokens: Int,
         reserveOutputTokens: Int = REDUCE_RESERVE_OUTPUT_TOKENS
-    ): Int = (maxNumTokens - reserveOutputTokens - SAFETY_TEMPLATE_TOKENS).coerceAtLeast(600)
+    ): Int = computeInputBudget(maxNumTokens, reserveOutputTokens)
 
     fun estimateTokens(text: String): Int {
         if (text.isEmpty()) return 0
@@ -160,7 +235,10 @@ object TokenEstimator {
         maxNumTokens: Int = MAX_CONTEXT_TOKENS,
         stage: PromptStage = PromptStage.DIRECT
     ): Boolean {
-        val budget = maxNumTokens - reserveOutputTokens - SAFETY_TEMPLATE_TOKENS
+        val budget = maxDirectInputTokensFor(
+            maxNumTokens = maxNumTokens,
+            reserveOutputTokens = reserveOutputTokens
+        )
         return estimatePromptInputTokens(systemInstruction, userMessage, stage) <= budget
     }
 }

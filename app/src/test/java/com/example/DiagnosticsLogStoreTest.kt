@@ -235,12 +235,12 @@ class DiagnosticsLogStoreTest {
     }
 
     @Test
-    fun backendPreferenceFromIdDefaultsToAuto() {
+    fun backendPreferenceFromIdDefaultsToCpu() {
         assertEquals(LlmBackendPreference.GPU, LlmBackendPreference.fromId("gpu"))
         assertEquals(LlmBackendPreference.CPU, LlmBackendPreference.fromId("CPU"))
         assertEquals(LlmBackendPreference.AUTO, LlmBackendPreference.fromId("auto"))
-        assertEquals(LlmBackendPreference.AUTO, LlmBackendPreference.fromId("unknown"))
-        assertEquals(LlmBackendPreference.AUTO, LlmBackendPreference.fromId(null))
+        assertEquals(LlmBackendPreference.CPU, LlmBackendPreference.fromId("unknown"))
+        assertEquals(LlmBackendPreference.CPU, LlmBackendPreference.fromId(null))
     }
 
     @Test
@@ -453,7 +453,7 @@ class DiagnosticsLogStoreTest {
                 thinkingEnabled = false
             )
         )
-        assertEquals(4096, TokenEstimator.normalizeMaxNumTokens(5000))
+        assertEquals(5120, TokenEstimator.normalizeMaxNumTokens(5000))
         assertEquals(6144, TokenEstimator.normalizeMaxNumTokens(6144))
         assertEquals(8192, TokenEstimator.normalizeMaxNumTokens(8192))
     }

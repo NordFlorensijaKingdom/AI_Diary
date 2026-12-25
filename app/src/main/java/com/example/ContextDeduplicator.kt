@@ -14,7 +14,15 @@ data class DeduplicationResult(
 )
 
 /**
- * Результат распределения жёсткого бюджета токенов (4096) для прямого ответа модели.
+ * Отдельная реплика нативного многоходового диалога LiteRT-LM (`initialMessages`).
+ */
+data class ChatTurn(
+    val isUser: Boolean,
+    val text: String
+)
+
+/**
+ * Результат распределения жёсткого бюджета токенов для прямого ответа модели.
  */
 data class AllocatedPrompt(
     val systemInstruction: String,
@@ -23,7 +31,10 @@ data class AllocatedPrompt(
     val droppedHistoryCount: Int,
     val memoryCharsKept: Int,
     val estimatedInputTokens: Int,
-    val wasTrimmed: Boolean
+    val wasTrimmed: Boolean,
+    val historyTurns: List<ChatTurn> = emptyList(),
+    val currentTurnMessage: String = userMessage,
+    val memoryContext: String = ""
 )
 
 /**
@@ -329,9 +340,31 @@ object PromptBudgetAllocator {
 
     private const val MAX_SYSTEM_PROMPT_TOKENS = 420
     private const val MIN_MEMORY_TOKENS_RESERVE = 120
-    private const val HISTORY_HEADER = "Контекст:\n"
-    private const val MEMORY_HEADER = "Контекст памяти (служебно, не цитируй эти строки и не выводи слово [ПАМЯТЬ] в ответе):\n"
-    private const val QUERY_PREFIX = "Запрос: "
+    private const val HISTORY_HEADER = "Предыдущие сообщения:\n"
+    private const val MEMORY_HEADER = "Факты из памяти:\n"
+
+    /**
+     * Нормализует список реплик под нативный chat template (`user -> model -> user`):
+     * удаляет пустые реплики, склеивает подряд идущие сообщения одной роли и отбрасывает
+     * ведущую реплику модели (многие шаблоны Llama/Qwen/Phi требуют начинать с user).
+     */
+    fun normalizeTurns(rawTurns: List<ChatTurn>): List<ChatTurn> {
+        val merged = mutableListOf<ChatTurn>()
+        for (turn in rawTurns) {
+            val clean = turn.text.trim()
+            if (clean.isEmpty()) continue
+            val last = merged.lastOrNull()
+            if (last != null && last.isUser == turn.isUser) {
+                merged[merged.lastIndex] = last.copy(text = "${last.text}\n\n$clean")
+            } else {
+                merged.add(turn.copy(text = clean))
+            }
+        }
+        while (merged.isNotEmpty() && !merged.first().isUser) {
+            merged.removeAt(0)
+        }
+        return merged
+    }
 
     fun allocateDirectChat(
         systemInstruction: String,
@@ -342,12 +375,20 @@ object PromptBudgetAllocator {
         maxMemoryTokens: Int = DiaryStorage.MEMORY_READ_BUDGET_TOKENS,
         maxNumTokens: Int = TokenEstimator.MAX_CONTEXT_TOKENS
     ): AllocatedPrompt {
-        val totalInputBudget = (maxNumTokens - reserveOutputTokens - TokenEstimator.SAFETY_TEMPLATE_TOKENS)
-            .coerceAtLeast(600)
+        val maxSysTokens = when {
+            maxNumTokens <= 768 -> 120
+            maxNumTokens <= 1400 -> 200
+            maxNumTokens <= 2400 -> 300
+            else -> MAX_SYSTEM_PROMPT_TOKENS
+        }
+        val totalInputBudget = TokenEstimator.maxDirectInputTokensFor(
+            maxNumTokens = maxNumTokens,
+            reserveOutputTokens = reserveOutputTokens
+        )
 
         var wasTrimmed = false
         val trimmedRawSystem = systemInstruction.trim()
-        val safeSystem = if (TokenEstimator.estimateTokens(trimmedRawSystem) > MAX_SYSTEM_PROMPT_TOKENS) {
+        val safeSystem = if (TokenEstimator.estimateTokens(trimmedRawSystem) > maxSysTokens) {
             wasTrimmed = true
             val timeIdx = trimmedRawSystem.lastIndexOf(DiaryStorage.CURRENT_TIME_MARKER)
             val reminderIdx = trimmedRawSystem.indexOf(DiaryStorage.REMINDER_ACTION_MARKER)
@@ -356,31 +397,40 @@ object PromptBudgetAllocator {
                 val dynamicSuffix = "\n" + trimmedRawSystem.substring(suffixStart).trim()
                 val basePart = trimmedRawSystem.substring(0, suffixStart).trim()
                 val suffixTokens = TokenEstimator.estimateTokens(dynamicSuffix)
-                val baseBudget = (MAX_SYSTEM_PROMPT_TOKENS - suffixTokens - 4).coerceAtLeast(64)
+                val baseBudget = (maxSysTokens - suffixTokens - 4).coerceAtLeast(32)
                 trimToTokenBudget(basePart, baseBudget) + dynamicSuffix
             } else {
-                trimToTokenBudget(trimmedRawSystem, MAX_SYSTEM_PROMPT_TOKENS)
+                trimToTokenBudget(trimmedRawSystem, maxSysTokens)
             }
         } else {
             trimmedRawSystem
         }
         val sysTokens = TokenEstimator.estimateTokens(safeSystem)
-        val userTotalBudget = (totalInputBudget - sysTokens - 24).coerceAtLeast(256)
+        val minUserFloor = when {
+            maxNumTokens <= 768 -> 96
+            maxNumTokens < 3072 -> 128
+            else -> 256
+        }
+        val userTotalBudget = (totalInputBudget - sysTokens - 24).coerceAtLeast(minUserFloor)
 
-        // 1. Текущий запрос пользователя — максимальный приоритет
+        // 1. Текущий запрос пользователя — максимальный приоритет, БЕЗ служебных префиксов
         val cleanQuery = newUserMessage.trim()
-        val queryReserveCap = (userTotalBudget * 0.55).toInt().coerceAtLeast(180)
-        val queryTokensRaw = TokenEstimator.estimateTokens("$QUERY_PREFIX$cleanQuery")
+        val queryFloor = when {
+            maxNumTokens <= 768 -> 64
+            maxNumTokens < 3072 -> 96
+            else -> 180
+        }
+        val queryReserveCap = (userTotalBudget * 0.55).toInt().coerceAtLeast(queryFloor)
+        val queryTokensRaw = TokenEstimator.estimateTokens(cleanQuery)
         val safeQuery = if (queryTokensRaw > queryReserveCap) {
             wasTrimmed = true
             trimToTokenBudget(cleanQuery, (queryReserveCap - 12).coerceAtLeast(100))
         } else {
             cleanQuery
         }
-        val queryPart = "$QUERY_PREFIX$safeQuery"
-        var remaining = (userTotalBudget - TokenEstimator.estimateTokens(queryPart) - 16).coerceAtLeast(0)
+        var remaining = (userTotalBudget - TokenEstimator.estimateTokens(safeQuery) - 16).coerceAtLeast(0)
 
-        // 2. Дедуплицированный блок памяти (индекс / дополнения кластеров)
+        // 2. Дедуплицированный блок памяти (передаётся в systemInstruction, не загрязняя реплики пользователя)
         val cleanMemory = memoryText.trim()
         val memoryBudget = minOf(maxMemoryTokens, remaining)
         var safeMemory = ""
@@ -401,31 +451,38 @@ object PromptBudgetAllocator {
             wasTrimmed = true
         }
 
-        // 3. Хвост чата — набираем от самых свежих сообщений к более старым
+        // 3. Хвост чата — набираем от самых свежих сообщений к более старым, отбрасывая отравленные эхо-ответы
         val validHistory = recentMessages
             .filter { it.sender == Sender.USER || it.sender == Sender.ASSISTANT }
             .takeLast(DiaryStorage.MAX_CONTEXT_MESSAGES)
-        val pickedHistoryLines = ArrayDeque<String>()
+        val pickedTurns = ArrayDeque<ChatTurn>()
         var droppedHistory = 0
         if (validHistory.isNotEmpty() && remaining >= 48) {
             var historyBudget = (remaining - TokenEstimator.estimateTokens(HISTORY_HEADER) - 8).coerceAtLeast(0)
             for (idx in validHistory.indices.reversed()) {
                 val msg = validHistory[idx]
-                val role = if (msg.sender == Sender.USER) "U" else "A"
-                val cleanBody = ResponseSanitizer.sanitizeAssistantOutput(msg.text, isStreaming = false).trim()
+                val cleanBody = if (msg.sender == Sender.ASSISTANT) {
+                    ResponseSanitizer.sanitizeAssistantForHistory(msg.text)
+                } else {
+                    msg.text.trim()
+                }
                 val filesTag = if (msg.attachmentNames.isNotEmpty()) {
                     "[Файлы: ${msg.attachmentNames.joinToString(", ")}] "
                 } else ""
-                val fullLine = "$role: $filesTag$cleanBody".trimEnd()
-                val lineTokens = TokenEstimator.estimateTokens(fullLine)
+                val turnText = "$filesTag$cleanBody".trim()
+                if (turnText.isEmpty()) {
+                    droppedHistory++
+                    continue
+                }
+                val lineTokens = TokenEstimator.estimateTokens(turnText) + 12
                 if (lineTokens <= historyBudget) {
-                    pickedHistoryLines.addFirst(fullLine)
+                    pickedTurns.addFirst(ChatTurn(isUser = msg.sender == Sender.USER, text = turnText))
                     historyBudget -= lineTokens
-                } else if (pickedHistoryLines.isEmpty() && historyBudget >= 48) {
+                } else if (pickedTurns.isEmpty() && historyBudget >= 48) {
                     wasTrimmed = true
-                    val clipped = trimToTokenBudget(fullLine, historyBudget)
+                    val clipped = trimToTokenBudget(turnText, (historyBudget - 12).coerceAtLeast(24))
                     if (clipped.isNotBlank()) {
-                        pickedHistoryLines.addFirst(clipped)
+                        pickedTurns.addFirst(ChatTurn(isUser = msg.sender == Sender.USER, text = clipped))
                     }
                     droppedHistory += idx
                     break
@@ -440,24 +497,34 @@ object PromptBudgetAllocator {
             if (droppedHistory > 0) wasTrimmed = true
         }
 
-        fun assemble(mem: String, histLines: Collection<String>, q: String): String {
-            if (mem.isEmpty() && histLines.isEmpty()) return q
+        // Гарантируем чередование user -> model для нативных chat template
+        var normalizedTurns = normalizeTurns(pickedTurns.toList())
+        val removedByNormalize = (pickedTurns.size - normalizedTurns.size).coerceAtLeast(0)
+        if (removedByNormalize > 0) {
+            droppedHistory += removedByNormalize
+        }
+
+        fun assembleFallback(mem: String, turns: List<ChatTurn>, q: String): String {
+            if (mem.isEmpty() && turns.isEmpty()) return q
             return buildString {
                 if (mem.isNotEmpty()) {
                     append(MEMORY_HEADER)
                     appendLine(mem)
                     appendLine()
                 }
-                if (histLines.isNotEmpty()) {
+                if (turns.isNotEmpty()) {
                     append(HISTORY_HEADER)
-                    histLines.forEach { appendLine(it) }
+                    turns.forEach { t ->
+                        val role = if (t.isUser) "Пользователь" else "Помощник"
+                        appendLine("$role: ${t.text}")
+                    }
                     appendLine()
                 }
-                append("$QUERY_PREFIX$q")
+                append(q)
             }.trim()
         }
 
-        var finalUserPrompt = assemble(safeMemory, pickedHistoryLines, safeQuery)
+        var finalUserPrompt = assembleFallback(safeMemory, normalizedTurns, safeQuery)
         var finalEst = TokenEstimator.estimatePromptInputTokens(
             safeSystem,
             finalUserPrompt,
@@ -465,11 +532,11 @@ object PromptBudgetAllocator {
         )
 
         // Финальный защитный проход от погрешности суммирования estimateTokens (строго <= totalInputBudget)
-        while (finalEst > totalInputBudget && pickedHistoryLines.isNotEmpty()) {
+        while (finalEst > totalInputBudget && normalizedTurns.isNotEmpty()) {
             wasTrimmed = true
-            pickedHistoryLines.removeFirst()
+            normalizedTurns = normalizeTurns(normalizedTurns.drop(1))
             droppedHistory++
-            finalUserPrompt = assemble(safeMemory, pickedHistoryLines, safeQuery)
+            finalUserPrompt = assembleFallback(safeMemory, normalizedTurns, safeQuery)
             finalEst = TokenEstimator.estimatePromptInputTokens(
                 safeSystem,
                 finalUserPrompt,
@@ -488,7 +555,7 @@ object PromptBudgetAllocator {
                 val slice = safeMemory.take(nextLen)
                 slice.substringBeforeLast('\n', slice).trim()
             }
-            finalUserPrompt = assemble(safeMemory, pickedHistoryLines, safeQuery)
+            finalUserPrompt = assembleFallback(safeMemory, normalizedTurns, safeQuery)
             finalEst = TokenEstimator.estimatePromptInputTokens(
                 safeSystem,
                 finalUserPrompt,
@@ -499,11 +566,14 @@ object PromptBudgetAllocator {
         return AllocatedPrompt(
             systemInstruction = safeSystem,
             userMessage = finalUserPrompt,
-            includedHistoryCount = pickedHistoryLines.size,
+            includedHistoryCount = normalizedTurns.size,
             droppedHistoryCount = droppedHistory,
             memoryCharsKept = safeMemory.length,
             estimatedInputTokens = finalEst,
-            wasTrimmed = wasTrimmed
+            wasTrimmed = wasTrimmed,
+            historyTurns = normalizedTurns,
+            currentTurnMessage = safeQuery,
+            memoryContext = safeMemory
         )
     }
 

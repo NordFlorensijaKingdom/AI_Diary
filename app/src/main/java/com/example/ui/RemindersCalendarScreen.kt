@@ -39,6 +39,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.AccessTime
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Repeat
 import androidx.compose.material.icons.rounded.Add
@@ -109,6 +110,7 @@ fun RemindersCalendarScreen(
     onUpdateReminder: (id: String, title: String, note: String, triggerAtMillis: Long, recurrence: RecurrenceRule, isEnabled: Boolean) -> Unit,
     onToggleReminder: (id: String, enabled: Boolean) -> Unit,
     onDeleteReminder: (id: String) -> Unit,
+    onDeleteInactiveReminders: () -> Unit = {},
     snackbarHostState: SnackbarHostState
 ) {
     BackHandler(onBack = onBack)
@@ -143,6 +145,7 @@ fun RemindersCalendarScreen(
     var showEditorDialog by rememberSaveable { mutableStateOf(false) }
     var editingReminderId by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteCandidateId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showDeleteInactiveDialog by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(userNotice) {
         if (!userNotice.isNullOrBlank()) {
@@ -165,6 +168,7 @@ fun RemindersCalendarScreen(
             .filter { it.recurrence != RecurrenceRule.ONCE || it.triggerAtMillis >= now - 86_400_000L || it.isEnabled }
             .sortedWith(compareByDescending<ReminderItem> { it.isEnabled }.thenBy { it.triggerAtMillis })
     }
+    val inactiveCount = remember(reminders) { reminders.count { !it.isEnabled } }
     val displayedList = if (activeTab == CalendarListTab.SELECTED_DAY) dayReminders else upcomingReminders
 
     Scaffold(
@@ -315,6 +319,14 @@ fun RemindersCalendarScreen(
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
                         )
                     }
+                }
+
+                item(key = "delete_inactive_bar") {
+                    DeleteInactiveButton(
+                        inactiveCount = inactiveCount,
+                        onClick = { showDeleteInactiveDialog = true },
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
 
                 if (displayedList.isEmpty()) {
@@ -471,6 +483,135 @@ fun RemindersCalendarScreen(
                 }
             }
         )
+    }
+
+    if (showDeleteInactiveDialog && inactiveCount > 0) {
+        AlertDialog(
+            onDismissRequest = { showDeleteInactiveDialog = false },
+            title = {
+                Text(
+                    text = stringResource(R.string.calendar_delete_inactive_title),
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.calendar_delete_inactive_body, inactiveCount),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteInactiveReminders()
+                        showDeleteInactiveDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.testTag("confirm_delete_inactive_button")
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_delete),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteInactiveDialog = false }) {
+                    Text(
+                        text = stringResource(R.string.action_cancel),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun DeleteInactiveButton(
+    inactiveCount: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isEnabled = inactiveCount > 0
+    val containerColor = if (isEnabled) {
+        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLow
+    }
+    val borderColor = if (isEnabled) {
+        MaterialTheme.colorScheme.error.copy(alpha = 0.28f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant
+    }
+    val iconColor = if (isEnabled) {
+        MaterialTheme.colorScheme.error
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+    }
+    val labelColor = if (isEnabled) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+    }
+    Surface(
+        color = containerColor,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(width = 1.dp, color = borderColor),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(enabled = isEnabled, onClick = onClick)
+            .testTag("calendar_delete_inactive_button")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.DeleteSweep,
+                contentDescription = null,
+                tint = iconColor,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = stringResource(R.string.calendar_delete_inactive_button),
+                style = MaterialTheme.typography.labelLarge,
+                color = labelColor,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.width(8.dp))
+            Surface(
+                color = if (isEnabled) {
+                    MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                shape = CircleShape
+            ) {
+                Text(
+                    text = inactiveCount.toString(),
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = iconColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                )
+            }
+        }
     }
 }
 

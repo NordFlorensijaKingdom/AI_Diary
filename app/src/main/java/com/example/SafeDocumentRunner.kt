@@ -31,6 +31,9 @@ class SafeDocumentRunner private constructor(
         maxOutputTokens: Int?,
         forceRecreateSession: Boolean,
         reuseSessionGroup: String?,
+        historyTurns: List<ChatTurn>,
+        memoryContext: String,
+        fallbackUserMessage: String?,
         onPartialThinking: suspend (String) -> Unit,
         onPartialText: suspend (String) -> Unit
     ) -> LlmCallResult,
@@ -49,8 +52,13 @@ class SafeDocumentRunner private constructor(
         ) -> Result<LocalLlmManager.LlmGenerationResult>
     ) : this(
         diaryStorage = diaryStorage,
-        dispatchCall = { _, systemInstruction, userMessage, _, _, _, _, onPartialText ->
-            generate(systemInstruction, userMessage, onPartialText).fold(
+        dispatchCall = { _, systemInstruction, userMessage, _, _, _, _, memoryContext, fallbackUserMessage, _, onPartialText ->
+            val effectiveSys = if (memoryContext.isNotBlank()) {
+                "$systemInstruction\n\nФакты из памяти:\n$memoryContext"
+            } else {
+                systemInstruction
+            }
+            generate(effectiveSys, fallbackUserMessage ?: userMessage, onPartialText).fold(
                 onSuccess = { gen ->
                     when {
                         gen.wasCancelled -> LlmCallResult.Cancelled
@@ -84,11 +92,14 @@ class SafeDocumentRunner private constructor(
         llmEngine: LocalLlmEngine
     ) : this(
         diaryStorage = diaryStorage,
-        dispatchCall = { role, systemInstruction, userMessage, maxOutputTokens, forceRecreateSession, reuseSessionGroup, onPartialThinking, onPartialText ->
-            llmEngine.generateCallForTaskWithThinking(
+        dispatchCall = { role, systemInstruction, userMessage, maxOutputTokens, forceRecreateSession, reuseSessionGroup, historyTurns, memoryContext, fallbackUserMessage, onPartialThinking, onPartialText ->
+            llmEngine.generateCallForTaskWithTurns(
                 role = role,
                 systemInstruction = systemInstruction,
                 userMessage = userMessage,
+                historyTurns = historyTurns,
+                memoryContext = memoryContext,
+                fallbackUserMessage = fallbackUserMessage,
                 maxOutputTokens = maxOutputTokens,
                 forceRecreateSession = forceRecreateSession,
                 reuseSessionGroup = reuseSessionGroup,
@@ -175,6 +186,8 @@ class SafeDocumentRunner private constructor(
         memoryBlock: String,
         attachments: List<AttachedFileDraft>,
         userQuery: String,
+        includeDiaryInstructions: Boolean = true,
+        remindersEnabled: Boolean = true,
         onProgress: suspend (DocumentProcessingProgress?) -> Unit = {},
         onPartialThinking: suspend (String) -> Unit = {},
         onPartialText: suspend (String) -> Unit = {}
@@ -203,11 +216,15 @@ class SafeDocumentRunner private constructor(
         // --- Обычный чат без вложений (с дедупликацией и динамическим бюджетом контекста) ---
         if (attachments.isEmpty()) {
             val activeMaxNumTokens = getMaxNumTokens()
-            val reserveForInput = if (getThinkingEnabled()) {
+            val rawReserveForInput = if (getThinkingEnabled()) {
                 TokenEstimator.DEFAULT_RESERVE_OUTPUT_TOKENS
             } else {
                 TokenEstimator.SIMPLE_MAX_OUTPUT_CAP
             }
+            val reserveForInput = TokenEstimator.effectiveReserveOutputTokens(
+                maxNumTokens = activeMaxNumTokens,
+                requestedReserve = rawReserveForInput
+            )
             val dedup = ContextDeduplicator.deduplicate(memoryBlock, recentMessages)
             val allocated = PromptBudgetAllocator.allocateDirectChat(
                 systemInstruction = systemInstruction,
@@ -228,22 +245,18 @@ class SafeDocumentRunner private constructor(
                     "dedupSavedTok=${dedup.savedEstimatedTokens} dedupDroppedLines=${dedup.droppedLineCount} " +
                     "dedupDroppedClusters=${dedup.droppedClusterCount}"
             )
-            val timeMarkerIdx = allocated.systemInstruction.lastIndexOf(DiaryStorage.CURRENT_TIME_MARKER)
-            val reminderMarkerIdx = allocated.systemInstruction.indexOf(DiaryStorage.REMINDER_ACTION_MARKER)
-            val suffixStart = listOf(timeMarkerIdx, reminderMarkerIdx).filter { it >= 0 }.minOrNull() ?: -1
-            val finalFallbackSys = if (suffixStart >= 0) {
-                SIMPLE_FINAL_SYSTEM_PROMPT + "\n" + allocated.systemInstruction.substring(suffixStart).trim()
-            } else {
-                SIMPLE_FINAL_SYSTEM_PROMPT
-            }
+            val finalFallbackSys = buildFallbackFinalSystemPrompt(allocated.systemInstruction)
             val outcome = executeWithRetry(
                 stage = "Final",
                 chunkIndex = "direct",
                 role = LlmTaskRole.CHAT_FINAL,
                 systemInstruction = allocated.systemInstruction,
                 fallbackSystemInstruction = finalFallbackSys,
-                userMessage = allocated.userMessage,
+                userMessage = allocated.currentTurnMessage,
                 desiredMaxOutputTokens = directMaxOut,
+                historyTurns = allocated.historyTurns,
+                memoryContext = allocated.memoryContext,
+                fallbackUserMessage = allocated.userMessage,
                 onPartialThinking = onPartialThinking,
                 onPartialText = sanitizedStreamPartial,
                 stageType = TokenEstimator.PromptStage.DIRECT,
@@ -278,7 +291,7 @@ class SafeDocumentRunner private constructor(
                 is LlmCallResult.Success -> {
                     val untouchedRaw = call.rawOutput.ifEmpty { call.text }
                     val parsed = ResponseSanitizer.splitThinkingAndAnswer(untouchedRaw, isStreaming = false)
-                    val hasReminderActions = ReminderActionParser.hasActionCandidate(untouchedRaw)
+                    val hasReminderActions = remindersEnabled && ReminderActionParser.hasActionCandidate(untouchedRaw)
                     val clean = if (parsed.answerText.isBlank() && hasReminderActions) {
                         "Готово, обрабатываю напоминание."
                     } else {
@@ -350,7 +363,7 @@ class SafeDocumentRunner private constructor(
                 chunkIndex = "direct_attach",
                 role = LlmTaskRole.CHAT_FINAL,
                 systemInstruction = systemInstruction,
-                fallbackSystemInstruction = SIMPLE_FINAL_SYSTEM_PROMPT,
+                fallbackSystemInstruction = buildFallbackFinalSystemPrompt(systemInstruction),
                 userMessage = fullDirectPrompt,
                 desiredMaxOutputTokens = maxOut,
                 reuseSessionGroup = null,
@@ -398,7 +411,8 @@ class SafeDocumentRunner private constructor(
                 retriedSteps = retriedSteps,
                 failedChunkMarkers = failedChunkMarkers,
                 ttftMs = ttftMs,
-                avgChunkMs = 0L
+                avgChunkMs = 0L,
+                remindersEnabled = remindersEnabled
             )
         }
 
@@ -433,7 +447,7 @@ class SafeDocumentRunner private constructor(
                 chunkIndex = "compact_attach",
                 role = LlmTaskRole.CHAT_FINAL,
                 systemInstruction = systemInstruction,
-                fallbackSystemInstruction = SIMPLE_FINAL_SYSTEM_PROMPT,
+                fallbackSystemInstruction = buildFallbackFinalSystemPrompt(systemInstruction),
                 userMessage = compactDirectPrompt,
                 desiredMaxOutputTokens = maxOut,
                 reuseSessionGroup = null,
@@ -482,13 +496,14 @@ class SafeDocumentRunner private constructor(
                 retriedSteps = retriedSteps,
                 failedChunkMarkers = failedChunkMarkers,
                 ttftMs = ttftMs,
-                avgChunkMs = 0L
+                avgChunkMs = 0L,
+                remindersEnabled = remindersEnabled
             )
         }
 
         // Вариант 3: единый аккуратный Map-Reduce пайплайн
         val intent = detectQueryIntent(userQuery)
-        val mapSystemPrompt = buildMapSystemPrompt(intent)
+        val mapSystemPrompt = buildMapSystemPrompt(intent, includeDiaryInstructions = includeDiaryInstructions)
         val effectiveReserve = effectiveMapReserveTokens(intent)
         val maxMapSummaryChars = effectiveMaxMapSummaryChars(intent)
         val safeShortQuery = ResponseSanitizer.sanitizeChunkForLlmInput(userQuery.take(260))
@@ -497,13 +512,15 @@ class SafeDocumentRunner private constructor(
             TokenEstimator.estimateTokens(bundle.fileNamesHeader) +
             TokenEstimator.frameOverheadTokens(TokenEstimator.PromptStage.MAP) +
             96
-        val maxChunkUpperCap = if (activeMaxCtx <= TokenEstimator.MAX_CONTEXT_TOKENS) {
-            3150
-        } else {
-            (activeMaxCtx - 946).coerceIn(3150, 5600)
+        val maxChunkUpperCap = when {
+            activeMaxCtx <= 1024 -> (activeMaxCtx - 240).coerceAtLeast(192)
+            activeMaxCtx < 3072 -> (activeMaxCtx - 420).coerceAtLeast(320)
+            activeMaxCtx <= TokenEstimator.MAX_CONTEXT_TOKENS -> 3150
+            else -> (activeMaxCtx - 946).coerceIn(3150, 5600)
         }
+        val minChunkFloor = minOf(900, (activeMaxCtx * 0.35).toInt().coerceAtLeast(140))
         val maxChunkTokens = (TokenEstimator.maxMapInputTokensForReserve(effectiveReserve, activeMaxCtx) - fixedMapOverhead)
-            .coerceIn(900, maxChunkUpperCap)
+            .coerceIn(minChunkFloor, maxChunkUpperCap.coerceAtLeast(minChunkFloor))
 
         val allChunks = chunkTextByBoundaries(
             text = combinedAttachmentsText,
@@ -697,18 +714,20 @@ class SafeDocumentRunner private constructor(
             var reducedNotes: List<String> = mapSummaries
             var reduceRound = 1
             val maxReducePasses = MAX_REDUCE_ROUNDS
-            val reduceSystemPrompt = buildReduceSystemPrompt(intent)
+            val reduceSystemPrompt = buildReduceSystemPrompt(intent, includeDiaryInstructions = includeDiaryInstructions)
             val finalSkeleton = bundle.skeletonText
-            val maxReduceUpperCap = if (activeMaxCtx <= TokenEstimator.MAX_CONTEXT_TOKENS) {
-                3150
-            } else {
-                (activeMaxCtx - 1024).coerceIn(3150, 5400)
+            val maxReduceUpperCap = when {
+                activeMaxCtx <= 1024 -> (activeMaxCtx - 240).coerceAtLeast(192)
+                activeMaxCtx < 3072 -> (activeMaxCtx - 420).coerceAtLeast(320)
+                activeMaxCtx <= TokenEstimator.MAX_CONTEXT_TOKENS -> 3150
+                else -> (activeMaxCtx - 1024).coerceIn(3150, 5400)
             }
+            val minReduceFloor = minOf(900, (activeMaxCtx * 0.35).toInt().coerceAtLeast(140))
             val maxReduceBatchInput = (TokenEstimator.maxReduceInputTokensFor(activeMaxCtx) -
                 TokenEstimator.estimateTokens(reduceSystemPrompt) -
                 TokenEstimator.estimateTokens(safeShortQuery) -
                 TokenEstimator.frameOverheadTokens(TokenEstimator.PromptStage.REDUCE) -
-                96).coerceIn(900, maxReduceUpperCap)
+                96).coerceIn(minReduceFloor, maxReduceUpperCap.coerceAtLeast(minReduceFloor))
 
             while (reducedNotes.isNotEmpty() &&
                 !fitsFinalAnswerBudget(
@@ -927,7 +946,7 @@ class SafeDocumentRunner private constructor(
                 chunkIndex = "final",
                 role = LlmTaskRole.CHAT_FINAL,
                 systemInstruction = systemInstruction,
-                fallbackSystemInstruction = SIMPLE_FINAL_SYSTEM_PROMPT,
+                fallbackSystemInstruction = buildFallbackFinalSystemPrompt(systemInstruction),
                 userMessage = finalPrompt,
                 desiredMaxOutputTokens = finalMaxOut,
                 reuseSessionGroup = null,
@@ -979,7 +998,8 @@ class SafeDocumentRunner private constructor(
                 retriedSteps = retriedSteps,
                 failedChunkMarkers = failedChunkMarkers,
                 ttftMs = ttftMs,
-                avgChunkMs = avgChunkMs
+                avgChunkMs = avgChunkMs,
+                remindersEnabled = remindersEnabled
             )
         } catch (c: CancellationException) {
             onProgress(null)
@@ -1017,13 +1037,16 @@ class SafeDocumentRunner private constructor(
         userMessage: String,
         desiredMaxOutputTokens: Int,
         reuseSessionGroup: String? = null,
+        historyTurns: List<ChatTurn> = emptyList(),
+        memoryContext: String = "",
+        fallbackUserMessage: String? = null,
         onPartialThinking: suspend (String) -> Unit = {},
         onPartialText: suspend (String) -> Unit,
         stageType: TokenEstimator.PromptStage = TokenEstimator.PromptStage.FINAL,
         precomputedEstTokens: Int? = null
     ): CallExecutionOutcome {
         val estFirst = precomputedEstTokens
-            ?: TokenEstimator.estimatePromptInputTokens(systemInstruction, userMessage, stageType)
+            ?: TokenEstimator.estimatePromptInputTokens(systemInstruction, fallbackUserMessage ?: userMessage, stageType)
         val firstMaxOut = computeSafeOutputTokens(estFirst, desiredMaxOutputTokens)
         val firstStartNs = System.nanoTime()
         val firstResult = dispatchCall(
@@ -1033,6 +1056,9 @@ class SafeDocumentRunner private constructor(
             firstMaxOut,
             false,
             reuseSessionGroup,
+            historyTurns,
+            memoryContext,
+            fallbackUserMessage,
             onPartialThinking,
             onPartialText
         )
@@ -1095,27 +1121,46 @@ class SafeDocumentRunner private constructor(
 
         // 1 ретрай: упрощённый системный промпт + увеличенный в пределах бюджета maxOutputTokens + пересоздание сессии
         val activeMaxNumTokens = getMaxNumTokens()
+        val safeTemplateTokens = TokenEstimator.effectiveSafetyTemplateTokens(activeMaxNumTokens)
+        val canKeepHistoryOnRetry = firstResult is LlmCallResult.EmptyOutput && historyTurns.isNotEmpty()
         val fallbackSysTokens = TokenEstimator.estimateTokens(fallbackSystemInstruction)
-        val retryEst = TokenEstimator.estimatePromptInputTokens(fallbackSystemInstruction, userMessage, stageType)
+        val retryHistoryTurns = if (canKeepHistoryOnRetry) historyTurns else emptyList()
+        val retryUserForEst = if (canKeepHistoryOnRetry) (fallbackUserMessage ?: userMessage) else userMessage
+        val retryEst = TokenEstimator.estimatePromptInputTokens(fallbackSystemInstruction, retryUserForEst, stageType)
         val increasedDesiredOut = (firstMaxOut + RETRY_OUTPUT_BOOST_TOKENS)
             .coerceAtMost(activeMaxNumTokens / 2)
         val retryMaxOut = computeSafeOutputTokens(retryEst, increasedDesiredOut)
-        val retryUserMessage = if (retryEst + retryMaxOut + TokenEstimator.SAFETY_TEMPLATE_TOKENS > activeMaxNumTokens) {
+        val keepHistoryFits = canKeepHistoryOnRetry &&
+            (retryEst + retryMaxOut + safeTemplateTokens <= activeMaxNumTokens)
+        val finalRetryHistoryTurns = if (keepHistoryFits) retryHistoryTurns else emptyList()
+        val baseRetryUserMessage = userMessage
+        val baseRetryEst = if (keepHistoryFits) {
+            retryEst
+        } else {
+            TokenEstimator.estimatePromptInputTokens(fallbackSystemInstruction, baseRetryUserMessage, stageType)
+        }
+        val baseRetryMaxOut = computeSafeOutputTokens(baseRetryEst, increasedDesiredOut)
+        val retryUserMessage = if (baseRetryEst + baseRetryMaxOut + safeTemplateTokens > activeMaxNumTokens) {
             val allowedUserTokens = (activeMaxNumTokens -
                 fallbackSysTokens -
-                retryMaxOut -
-                TokenEstimator.SAFETY_TEMPLATE_TOKENS -
+                baseRetryMaxOut -
+                safeTemplateTokens -
                 TokenEstimator.frameOverheadTokens(stageType) - 24).coerceAtLeast(180)
-            PromptBudgetAllocator.trimToTokenBudget(userMessage, allowedUserTokens)
+            PromptBudgetAllocator.trimToTokenBudget(baseRetryUserMessage, allowedUserTokens)
         } else {
-            userMessage
+            baseRetryUserMessage
         }
-        val finalRetryEst = if (retryUserMessage === userMessage) {
-            retryEst
+        val finalRetryEst = if (retryUserMessage === baseRetryUserMessage) {
+            baseRetryEst
         } else {
             TokenEstimator.estimatePromptInputTokens(fallbackSystemInstruction, retryUserMessage, stageType)
         }
-        val finalRetryMaxOut = computeSafeOutputTokens(finalRetryEst, retryMaxOut)
+        val finalRetryMaxOut = computeSafeOutputTokens(finalRetryEst, baseRetryMaxOut)
+        val retryFallbackUserMessage = when {
+            keepHistoryFits && retryUserMessage === baseRetryUserMessage -> fallbackUserMessage
+            retryUserMessage === baseRetryUserMessage && finalRetryHistoryTurns.isEmpty() -> retryUserMessage
+            else -> retryUserMessage
+        }
 
         val retryStartNs = System.nanoTime()
         val retryResult = dispatchCall(
@@ -1125,6 +1170,9 @@ class SafeDocumentRunner private constructor(
             finalRetryMaxOut,
             true,
             null,
+            finalRetryHistoryTurns,
+            memoryContext,
+            retryFallbackUserMessage,
             onPartialThinking,
             onPartialText
         )
@@ -1178,7 +1226,8 @@ class SafeDocumentRunner private constructor(
         retriedSteps: Int,
         failedChunkMarkers: List<String>,
         ttftMs: Long,
-        avgChunkMs: Long
+        avgChunkMs: Long,
+        remindersEnabled: Boolean = true
     ): Result<SafeRunResult> {
         val summaryBadge = buildSummaryBadge(
             chunksBeforeFilter = chunksBeforeFilter,
@@ -1227,7 +1276,7 @@ class SafeDocumentRunner private constructor(
             is LlmCallResult.Success -> {
                 val untouchedRaw = call.rawOutput.ifEmpty { call.text }
                 val parsed = ResponseSanitizer.splitThinkingAndAnswer(untouchedRaw, isStreaming = false)
-                val hasReminderActions = ReminderActionParser.hasActionCandidate(untouchedRaw)
+                val hasReminderActions = remindersEnabled && ReminderActionParser.hasActionCandidate(untouchedRaw)
                 val cleaned = if (parsed.answerText.isBlank() && hasReminderActions) {
                     "Готово, обрабатываю напоминание."
                 } else {
@@ -1345,7 +1394,9 @@ class SafeDocumentRunner private constructor(
     }
 
     private fun computeSafeOutputTokens(estInputTokens: Int, desiredOutputTokens: Int): Int {
-        val available = getMaxNumTokens() - estInputTokens - TokenEstimator.SAFETY_TEMPLATE_TOKENS
+        val maxCtx = getMaxNumTokens()
+        val safeTemplate = TokenEstimator.effectiveSafetyTemplateTokens(maxCtx)
+        val available = maxCtx - estInputTokens - safeTemplate
         return minOf(desiredOutputTokens, available).coerceAtLeast(MIN_SAFE_OUTPUT_TOKENS)
     }
 
@@ -1889,13 +1940,28 @@ class SafeDocumentRunner private constructor(
     private fun effectiveMaxMapSummaryChars(intent: QueryIntent): Int =
         if (intent.isBrief) 520 else if (intent.isDetailedCodeOrAudit) 760 else MAX_MAP_SUMMARY_CHARS
 
-    private fun buildMapSystemPrompt(intent: QueryIntent): String {
+    private fun buildFallbackFinalSystemPrompt(systemInstruction: String): String {
+        val timeMarkerIdx = systemInstruction.lastIndexOf(DiaryStorage.CURRENT_TIME_MARKER)
+        val reminderMarkerIdx = systemInstruction.indexOf(DiaryStorage.REMINDER_ACTION_MARKER)
+        val suffixStart = listOf(timeMarkerIdx, reminderMarkerIdx).filter { it >= 0 }.minOrNull() ?: -1
+        return if (suffixStart >= 0) {
+            SIMPLE_FINAL_SYSTEM_PROMPT + "\n" + systemInstruction.substring(suffixStart).trim()
+        } else {
+            SIMPLE_FINAL_SYSTEM_PROMPT
+        }
+    }
+
+    internal fun buildMapSystemPrompt(
+        intent: QueryIntent,
+        includeDiaryInstructions: Boolean = true
+    ): String {
         val formatRule = if (intent.isBrief) {
             "Телеграфно (4–5 строк): сущности | числа/даты | разделы/листы | суть."
         } else {
             "Сбалансировано (5–7 строк): заголовки разделов/листов | ключевые числа и даты | модули/решения/связи."
         }
-        return "Ты — экстрактор фактов из фрагмента прикреплённого файла. $formatRule Не выводи [ПАМЯТЬ] или [#IDX]."
+        val diaryGuard = if (includeDiaryInstructions) " Не выводи [ПАМЯТЬ] или [#IDX]." else ""
+        return "Ты — экстрактор фактов из фрагмента прикреплённого файла. $formatRule$diaryGuard"
     }
 
     private fun buildMapUserPrompt(
@@ -1918,13 +1984,17 @@ class SafeDocumentRunner private constructor(
         }
     }
 
-    private fun buildReduceSystemPrompt(intent: QueryIntent): String {
+    internal fun buildReduceSystemPrompt(
+        intent: QueryIntent,
+        includeDiaryInstructions: Boolean = true
+    ): String {
         val styleHint = if (intent.isBrief) {
             "Объедини кратко без дублей, сохранив ключевые цифры, даты и названия разделов."
         } else {
             "Объедини без повторов, сохранив имена функций/модулей, числа, даты и связи между разделами."
         }
-        return "Ты — модуль консолидации выжимок прикреплённого файла. $styleHint Не выводи теги [ПАМЯТЬ] или [#IDX]."
+        val diaryGuard = if (includeDiaryInstructions) " Не выводи теги [ПАМЯТЬ] или [#IDX]." else ""
+        return "Ты — модуль консолидации выжимок прикреплённого файла. $styleHint$diaryGuard"
     }
 
     private fun buildReduceUserPrompt(
@@ -2029,7 +2099,7 @@ class SafeDocumentRunner private constructor(
         private const val SIMPLE_REDUCE_SYSTEM_PROMPT =
             "Объедини заметки по файлу ниже в один краткий связный список без повторов."
         private const val SIMPLE_FINAL_SYSTEM_PROMPT =
-            "Дай краткий и точный ответ на вопрос пользователя по прикреплённому расшифрованному файлу."
+            "Отвечай на русском языке кратко, точно и по делу."
 
         private val NEGATION_PREFIX_REGEX = Regex("""(?<![а-яёa-z])(?:не|без|не\s+надо|не\s+нужно|вместо)\s+$""")
         private val CLAUSE_NEGATION_REGEX = Regex("""^(?:не|без|не\s+надо|не\s+нужно|вместо)\s+""")

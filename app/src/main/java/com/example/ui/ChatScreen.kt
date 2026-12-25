@@ -15,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -389,7 +390,7 @@ fun ChatScreen(
                     isGenerating = uiState.isGenerating,
                     pendingAttachments = uiState.pendingAttachments,
                     isExtractingAttachments = uiState.isExtractingAttachments,
-                    isGemma4Model = uiState.isGemma4ModelActive,
+                    supportsThinking = uiState.supportsThinkingForActiveModel,
                     thinkingEnabled = uiState.thinkingEnabled,
                     onAttachFiles = onAttachFiles,
                     onRemoveAttachment = onRemoveAttachment,
@@ -1150,7 +1151,7 @@ private fun ChatComposer(
     isGenerating: Boolean,
     pendingAttachments: List<AttachedFileDraft>,
     isExtractingAttachments: Boolean,
-    isGemma4Model: Boolean,
+    supportsThinking: Boolean,
     thinkingEnabled: Boolean,
     onAttachFiles: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
@@ -1370,61 +1371,67 @@ private fun ChatComposer(
                     }
                     val canOpenSelector = !isGenerating && !isModelLoading && installedModels.isNotEmpty()
 
-                    Row(
+                    BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 12.dp, end = 12.dp, bottom = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            .padding(start = 12.dp, end = 12.dp, bottom = 4.dp)
                     ) {
-                        Box(modifier = Modifier.weight(1f, fill = false)) {
-                            Row(
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable(enabled = canOpenSelector) {
-                                        modelMenuExpanded = true
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp)
-                                    .testTag("composer_model_dropdown"),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Memory,
-                                    contentDescription = stringResource(R.string.cd_select_model_dropdown),
-                                    tint = if (isModelReady) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = selectorLabel,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (isModelReady) {
-                                        MaterialTheme.colorScheme.onSurface
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false)
-                                )
-                                if (installedModels.isNotEmpty()) {
+                        val modelButtonWidth = (maxWidth * 0.50f).coerceIn(148.dp, 240.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(modifier = Modifier.width(modelButtonWidth)) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable(enabled = canOpenSelector) {
+                                            modelMenuExpanded = true
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                                        .testTag("composer_model_dropdown"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
                                     Icon(
-                                        imageVector = if (modelMenuExpanded) {
-                                            Icons.Rounded.KeyboardArrowUp
+                                        imageVector = Icons.Rounded.Memory,
+                                        contentDescription = stringResource(R.string.cd_select_model_dropdown),
+                                        tint = if (isModelReady) {
+                                            MaterialTheme.colorScheme.primary
                                         } else {
-                                            Icons.Rounded.KeyboardArrowDown
+                                            MaterialTheme.colorScheme.onSurfaceVariant
                                         },
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(16.dp)
                                     )
+                                    Text(
+                                        text = selectorLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (isModelReady) {
+                                            MaterialTheme.colorScheme.onSurface
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (installedModels.isNotEmpty()) {
+                                        Icon(
+                                            imageVector = if (modelMenuExpanded) {
+                                                Icons.Rounded.KeyboardArrowUp
+                                            } else {
+                                                Icons.Rounded.KeyboardArrowDown
+                                            },
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                 }
-                            }
 
                             StyledAnchoredPopup(
                                 expanded = modelMenuExpanded,
@@ -1511,11 +1518,12 @@ private fun ChatComposer(
                             }
                         }
 
-                        // Выпадающий список режима Gemma 4: simple (без размышлений) / thinking (с размышлениями)
+                        // Выпадающий список режима размышлений для всех поддерживающих его моделей
                         AnimatedVisibility(
-                            visible = isGemma4Model,
+                            visible = supportsThinking,
                             enter = fadeIn(),
-                            exit = fadeOut()
+                            exit = fadeOut(),
+                            modifier = Modifier.weight(1f, fill = false)
                         ) {
                             Box {
                                 val modeLabel = if (thinkingEnabled) {
@@ -1555,7 +1563,8 @@ private fun ChatComposer(
                                         },
                                         maxLines = 1,
                                         softWrap = false,
-                                        overflow = TextOverflow.Ellipsis
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
                                     )
                                     Icon(
                                         imageVector = if (thinkingMenuExpanded) {
@@ -1640,6 +1649,7 @@ private fun ChatComposer(
                     }
                 }
             }
+        }
         }
     }
 }

@@ -550,5 +550,192 @@ class FullAuditFixesTest {
             result.text.contains("Кодирование")
         )
     }
-}
 
+    @Test
+    fun `buildChatSystemInstruction omits diary and reminder blocks when disabled for static and custom roles`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val diaryStorage = DiaryStorage(context)
+        val nowPrompt = "2026-12-24 14:35 (чт, UTC+06:00)"
+
+        val staticNoDiaryNoRem = diaryStorage.buildChatSystemInstruction(
+            rolePrompt = "",
+            currentDateTimePrompt = nowPrompt,
+            includeReminderInstructions = false,
+            includeDiaryInstructions = false
+        )
+        assertTrue(staticNoDiaryNoRem.contains("Сейчас: $nowPrompt."))
+        assertFalse(staticNoDiaryNoRem.contains("памяти", ignoreCase = true))
+        assertFalse(staticNoDiaryNoRem.contains("[ПАМЯТЬ]"))
+        assertFalse(staticNoDiaryNoRem.contains("[/ПАМЯТЬ]"))
+        assertFalse(staticNoDiaryNoRem.contains("[#IDX]"))
+        assertFalse(staticNoDiaryNoRem.contains(DiaryStorage.REMINDER_ACTION_MARKER))
+        assertFalse(staticNoDiaryNoRem.contains("<reminder_action>"))
+
+        val customNoDiaryNoRem = diaryStorage.buildChatSystemInstruction(
+            rolePrompt = "Ты — краткий переводчик.",
+            currentDateTimePrompt = nowPrompt,
+            includeReminderInstructions = false,
+            includeDiaryInstructions = false
+        )
+        assertTrue(customNoDiaryNoRem.contains("Ты — краткий переводчик."))
+        assertTrue(customNoDiaryNoRem.contains("Сейчас: $nowPrompt."))
+        assertFalse(customNoDiaryNoRem.contains("памяти", ignoreCase = true))
+        assertFalse(customNoDiaryNoRem.contains("[ПАМЯТЬ]"))
+        assertFalse(customNoDiaryNoRem.contains("[/ПАМЯТЬ]"))
+        assertFalse(customNoDiaryNoRem.contains("[#IDX]"))
+        assertFalse(customNoDiaryNoRem.contains(DiaryStorage.REMINDER_ACTION_MARKER))
+        assertFalse(customNoDiaryNoRem.contains("<reminder_action>"))
+
+        val withBothEnabled = diaryStorage.buildChatSystemInstruction(
+            rolePrompt = "",
+            currentDateTimePrompt = nowPrompt,
+            includeReminderInstructions = true,
+            includeDiaryInstructions = true
+        )
+        assertTrue(withBothEnabled.contains("[ПАМЯТЬ]"))
+        assertTrue(withBothEnabled.contains("[#IDX]"))
+        assertTrue(withBothEnabled.contains(DiaryStorage.REMINDER_ACTION_MARKER))
+        assertTrue(withBothEnabled.contains("<reminder_action>"))
+
+        val diaryOnly = diaryStorage.buildChatSystemInstruction(
+            rolePrompt = "",
+            currentDateTimePrompt = nowPrompt,
+            includeReminderInstructions = false,
+            includeDiaryInstructions = true
+        )
+        assertTrue(diaryOnly.contains("памяти", ignoreCase = true))
+        assertTrue(diaryOnly.contains("[ПАМЯТЬ]"))
+        assertTrue(diaryOnly.contains("[#IDX]"))
+        assertFalse(diaryOnly.contains(DiaryStorage.REMINDER_ACTION_MARKER))
+        assertFalse(diaryOnly.contains("<reminder_action>"))
+
+        val remindersOnly = diaryStorage.buildChatSystemInstruction(
+            rolePrompt = "",
+            currentDateTimePrompt = nowPrompt,
+            includeReminderInstructions = true,
+            includeDiaryInstructions = false
+        )
+        assertFalse(remindersOnly.contains("памяти", ignoreCase = true))
+        assertFalse(remindersOnly.contains("[ПАМЯТЬ]"))
+        assertFalse(remindersOnly.contains("[#IDX]"))
+        assertTrue(remindersOnly.contains(DiaryStorage.REMINDER_ACTION_MARKER))
+        assertTrue(remindersOnly.contains("<reminder_action>"))
+
+        // All 4 combinations must produce strictly distinct prompt lengths/contents
+        assertTrue(staticNoDiaryNoRem.length < diaryOnly.length)
+        assertTrue(diaryOnly.length < withBothEnabled.length)
+        assertTrue(staticNoDiaryNoRem.length < remindersOnly.length)
+        assertTrue(remindersOnly.length < withBothEnabled.length)
+    }
+
+    @Test
+    fun `safeDocumentRunner gates diary markers and reminder fallback text on feature toggles`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val diaryStorage = DiaryStorage(context)
+        val rawTagOnly = "<reminder_action>{\"action\":\"create\",\"datetime\":\"2026-12-25T09:00\",\"title\":\"Тест\"}</reminder_action>"
+        val fakeEngine = object : LocalLlmEngine {
+            override fun isReady(): Boolean = true
+            override fun cancelGeneration() = Unit
+            override fun selectModelForTask(role: LlmTaskRole): String? = "fake.litertlm"
+            override suspend fun generateForTask(
+                role: LlmTaskRole,
+                systemInstruction: String,
+                userMessage: String,
+                temperature: Double,
+                topK: Int,
+                topP: Double,
+                maxOutputTokens: Int?,
+                forceRecreateSession: Boolean,
+                onPartialText: suspend (String) -> Unit
+            ): Result<LocalLlmManager.LlmGenerationResult> = Result.failure(UnsupportedOperationException())
+
+            override suspend fun generateCallForTaskWithThinking(
+                role: LlmTaskRole,
+                systemInstruction: String,
+                userMessage: String,
+                temperature: Double,
+                topK: Int,
+                topP: Double,
+                maxOutputTokens: Int?,
+                forceRecreateSession: Boolean,
+                reuseSessionGroup: String?,
+                onPartialThinking: suspend (String) -> Unit,
+                onPartialText: suspend (String) -> Unit
+            ): LlmCallResult = LlmCallResult.Success(
+                text = "",
+                rawOutput = rawTagOnly,
+                metrics = LocalLlmManager.LlmMetrics(10L, 20L, 10.0, 5)
+            )
+        }
+        val runner = SafeDocumentRunner(diaryStorage = diaryStorage, llmEngine = fakeEngine)
+
+        val intent = runner.detectQueryIntent("Кратко перескажи файл")
+        val mapNoDiary = runner.buildMapSystemPrompt(intent, includeDiaryInstructions = false)
+        val reduceNoDiary = runner.buildReduceSystemPrompt(intent, includeDiaryInstructions = false)
+        assertFalse(mapNoDiary.contains("[ПАМЯТЬ]"))
+        assertFalse(mapNoDiary.contains("[#IDX]"))
+        assertFalse(reduceNoDiary.contains("[ПАМЯТЬ]"))
+        assertFalse(reduceNoDiary.contains("[#IDX]"))
+
+        val mapWithDiary = runner.buildMapSystemPrompt(intent, includeDiaryInstructions = true)
+        val reduceWithDiary = runner.buildReduceSystemPrompt(intent, includeDiaryInstructions = true)
+        assertTrue(mapWithDiary.contains("[ПАМЯТЬ]"))
+        assertTrue(reduceWithDiary.contains("[ПАМЯТЬ]"))
+
+        val disabledResult = runner.run(
+            systemInstruction = "Системная инструкция",
+            recentMessages = emptyList(),
+            memoryBlock = "",
+            attachments = emptyList(),
+            userQuery = "Привет",
+            includeDiaryInstructions = false,
+            remindersEnabled = false
+        )
+        assertTrue("Tag-only output must fail as empty when remindersEnabled=false", disabledResult.isFailure)
+
+        val enabledResult = runner.run(
+            systemInstruction = "Системная инструкция",
+            recentMessages = emptyList(),
+            memoryBlock = "",
+            attachments = emptyList(),
+            userQuery = "Привет",
+            includeDiaryInstructions = false,
+            remindersEnabled = true
+        )
+        assertTrue(enabledResult.isSuccess)
+        assertEquals("Готово, обрабатываю напоминание.", enabledResult.getOrNull()?.text)
+    }
+
+    @Test
+    fun `reminderRepository deleteInactive removes only disabled items and preserves valid backup`() = runBlocking {
+        val dir = java.nio.file.Files.createTempDirectory("rem_repo_inactive_").toFile()
+        try {
+            val repo = ReminderRepository(dir)
+            val now = System.currentTimeMillis()
+            repo.add(ReminderItem(id = "active-1", title = "Активное 1", triggerAtMillis = now + 60_000L, isEnabled = true))
+            repo.add(ReminderItem(id = "inactive-1", title = "Выключенное 1", triggerAtMillis = now + 120_000L, isEnabled = false))
+            repo.add(ReminderItem(id = "inactive-2", title = "Выключенное 2", triggerAtMillis = now + 180_000L, isEnabled = false))
+
+            val removedIds = repo.deleteInactive()
+            assertEquals(setOf("inactive-1", "inactive-2"), removedIds.toSet())
+            val remaining = repo.getAll()
+            assertEquals(listOf("active-1"), remaining.map { it.id })
+
+            // Verify backup safety when primary JSON is corrupt on reload
+            val primaryFile = File(dir, ReminderRepository.FILE_NAME)
+            val backupFile = File(dir, "reminders.json.bak")
+            assertTrue(backupFile.exists())
+            val validBackupText = backupFile.readText(Charsets.UTF_8)
+            primaryFile.writeText("{corrupted-json", Charsets.UTF_8)
+
+            val freshRepo = ReminderRepository(dir)
+            val recovered = freshRepo.getAll()
+            assertTrue(recovered.isNotEmpty())
+            // Saving a new reminder must NOT overwrite the valid backup with "{corrupted-json"
+            freshRepo.add(ReminderItem(id = "active-2", title = "Активное 2", triggerAtMillis = now + 240_000L, isEnabled = true))
+            assertEquals(validBackupText, backupFile.readText(Charsets.UTF_8))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+}

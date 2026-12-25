@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -48,13 +49,16 @@ import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -64,6 +68,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -76,10 +81,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -631,101 +638,240 @@ fun SettingsScreen(
                         )
                         Spacer(Modifier.height(8.dp))
                         val controlsEnabled = uiState.modelState !is ModelState.Loading && !uiState.isGenerating
-                        Row(
+                        val hasLoadedModel = uiState.modelState is ModelState.Ready
+                        val effectiveSelectedTokens = if (hasLoadedModel) {
+                            TokenEstimator.normalizeMaxNumTokens(uiState.activeMaxNumTokens)
+                        } else {
+                            TokenEstimator.normalizeMaxNumTokens(uiState.maxNumTokensPreference)
+                        }
+                        var draftMaxTokens by remember(effectiveSelectedTokens) {
+                            mutableIntStateOf(effectiveSelectedTokens)
+                        }
+                        val hasPendingTokenChange = draftMaxTokens != effectiveSelectedTokens
+                        val stepCount = ((TokenEstimator.MAX_ALLOWED_CONTEXT_TOKENS - TokenEstimator.MIN_CONTEXT_TOKENS) /
+                            TokenEstimator.CONTEXT_TOKENS_STEP) - 1
+
+                        fun updateDraftTokens(newValue: Int) {
+                            val normalized = TokenEstimator.normalizeMaxNumTokens(newValue)
+                            draftMaxTokens = normalized
+                            if (!hasLoadedModel) {
+                                onChangeMaxNumTokens(normalized)
+                            }
+                        }
+
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(IntrinsicSize.Min),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                .alpha(if (controlsEnabled) 1f else 0.55f)
                         ) {
-                            TokenEstimator.MAX_NUM_TOKENS_OPTIONS.forEach { optionTokens ->
-                                val isSelected = uiState.maxNumTokensPreference == optionTokens
-                                val isDefault = optionTokens == TokenEstimator.MAX_CONTEXT_TOKENS
-                                val isRecommended = optionTokens == 6144
-                                val subLabel = when {
-                                    isDefault -> "по умолч."
-                                    isRecommended -> "рек."
-                                    else -> "макс."
-                                }
-                                Surface(
-                                    color = if (isSelected) {
-                                        MaterialTheme.colorScheme.primaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceContainerLow
-                                    },
-                                    contentColor = if (isSelected) {
-                                        MaterialTheme.colorScheme.onPrimaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                    shape = RoundedCornerShape(14.dp),
-                                    border = BorderStroke(
-                                        width = if (isSelected) 1.5.dp else 1.dp,
-                                        color = if (isSelected) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else {
-                                            MaterialTheme.colorScheme.outline
-                                        }
-                                    ),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight()
-                                        .heightIn(min = 56.dp)
-                                        .alpha(if (controlsEnabled) 1f else 0.5f)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .semantics {
-                                            selected = isSelected
-                                            role = Role.RadioButton
-                                        }
-                                        .clickable(enabled = controlsEnabled) {
-                                            onChangeMaxNumTokens(optionTokens)
-                                        }
-                                        .testTag("max_tokens_chip_$optionTokens")
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
+                                    FilledTonalIconButton(
+                                        onClick = {
+                                            updateDraftTokens(TokenEstimator.stepContextTokens(draftMaxTokens, -1))
+                                        },
+                                        enabled = controlsEnabled && draftMaxTokens > TokenEstimator.MIN_CONTEXT_TOKENS,
+                                        modifier = Modifier.testTag("max_tokens_decrement_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Remove,
+                                            contentDescription = "Уменьшить на ${TokenEstimator.CONTEXT_TOKENS_STEP} токенов"
+                                        )
+                                    }
+
                                     Column(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .padding(horizontal = 6.dp, vertical = 8.dp),
                                         horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)
+                                        modifier = Modifier.weight(1f)
                                     ) {
                                         Text(
-                                            text = "$optionTokens",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                            text = "$draftMaxTokens токенов",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurface,
                                             maxLines = 1,
                                             softWrap = false,
-                                            textAlign = TextAlign.Center
+                                            modifier = Modifier.testTag("max_tokens_value_label")
                                         )
                                         Text(
-                                            text = subLabel,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (isSelected) {
-                                                MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            text = when {
+                                                draftMaxTokens <= 1024 -> "Минимум · шаг ${TokenEstimator.CONTEXT_TOKENS_STEP}"
+                                                draftMaxTokens == TokenEstimator.MAX_CONTEXT_TOKENS -> "Стандарт · шаг ${TokenEstimator.CONTEXT_TOKENS_STEP}"
+                                                draftMaxTokens == TokenEstimator.MAX_ALLOWED_CONTEXT_TOKENS -> "Максимум · шаг ${TokenEstimator.CONTEXT_TOKENS_STEP}"
+                                                else -> "Шаг ${TokenEstimator.CONTEXT_TOKENS_STEP} токенов"
                                             },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
-                                            softWrap = false,
-                                            overflow = TextOverflow.Ellipsis,
-                                            textAlign = TextAlign.Center
+                                            softWrap = false
                                         )
+                                    }
+
+                                    FilledTonalIconButton(
+                                        onClick = {
+                                            updateDraftTokens(TokenEstimator.stepContextTokens(draftMaxTokens, 1))
+                                        },
+                                        enabled = controlsEnabled && draftMaxTokens < TokenEstimator.MAX_ALLOWED_CONTEXT_TOKENS,
+                                        modifier = Modifier.testTag("max_tokens_increment_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Add,
+                                            contentDescription = "Увеличить на ${TokenEstimator.CONTEXT_TOKENS_STEP} токенов"
+                                        )
+                                    }
+                                }
+
+                                Slider(
+                                    value = draftMaxTokens.toFloat(),
+                                    onValueChange = { raw ->
+                                        draftMaxTokens = TokenEstimator.normalizeMaxNumTokens(raw.roundToInt())
+                                    },
+                                    onValueChangeFinished = {
+                                        if (!hasLoadedModel) {
+                                            onChangeMaxNumTokens(draftMaxTokens)
+                                        }
+                                    },
+                                    valueRange = TokenEstimator.MIN_CONTEXT_TOKENS.toFloat()..TokenEstimator.MAX_ALLOWED_CONTEXT_TOKENS.toFloat(),
+                                    steps = stepCount,
+                                    enabled = controlsEnabled,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("max_tokens_slider")
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "${TokenEstimator.MIN_CONTEXT_TOKENS} (мин.)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = "${TokenEstimator.MAX_CONTEXT_TOKENS}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = "${TokenEstimator.MAX_ALLOWED_CONTEXT_TOKENS} (макс.)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    TokenEstimator.CONTEXT_TOKEN_PRESETS.forEach { presetTokens ->
+                                        val isSelected = draftMaxTokens == presetTokens
+                                        Surface(
+                                            color = if (isSelected) {
+                                                MaterialTheme.colorScheme.primaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.surface
+                                            },
+                                            contentColor = if (isSelected) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            },
+                                            shape = RoundedCornerShape(12.dp),
+                                            border = BorderStroke(
+                                                width = if (isSelected) 1.5.dp else 1.dp,
+                                                color = if (isSelected) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.outlineVariant
+                                                }
+                                            ),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .semantics {
+                                                    selected = isSelected
+                                                    role = Role.RadioButton
+                                                }
+                                                .clickable(enabled = controlsEnabled) {
+                                                    updateDraftTokens(presetTokens)
+                                                }
+                                                .testTag("max_tokens_chip_$presetTokens")
+                                        ) {
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                            ) {
+                                                Text(
+                                                    text = "$presetTokens",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    softWrap = false
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                AnimatedVisibility(visible = hasLoadedModel && hasPendingTokenChange) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        TextButton(
+                                            onClick = { draftMaxTokens = effectiveSelectedTokens },
+                                            enabled = controlsEnabled,
+                                            modifier = Modifier.testTag("max_tokens_reset_button")
+                                        ) {
+                                            Text(text = stringResource(R.string.settings_max_tokens_reset))
+                                        }
+                                        Button(
+                                            onClick = { onChangeMaxNumTokens(draftMaxTokens) },
+                                            enabled = controlsEnabled,
+                                            modifier = Modifier.testTag("max_tokens_apply_button")
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.settings_max_tokens_apply, draftMaxTokens),
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                         Spacer(Modifier.height(8.dp))
+                        val isHighCtx = draftMaxTokens > TokenEstimator.MAX_CONTEXT_TOKENS
+                        val isLightCtx = draftMaxTokens <= 1536
                         Surface(
-                            color = if (uiState.maxNumTokensPreference > TokenEstimator.MAX_CONTEXT_TOKENS) {
-                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainerLow
+                            color = when {
+                                isHighCtx -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f)
+                                isLightCtx -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                                else -> MaterialTheme.colorScheme.surfaceContainerLow
                             },
                             border = BorderStroke(
                                 width = 1.dp,
-                                color = if (uiState.maxNumTokensPreference > TokenEstimator.MAX_CONTEXT_TOKENS) {
-                                    MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
-                                } else {
-                                    MaterialTheme.colorScheme.outlineVariant
+                                color = when {
+                                    isHighCtx -> MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                                    isLightCtx -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)
+                                    else -> MaterialTheme.colorScheme.outlineVariant
                                 }
                             ),
                             shape = RoundedCornerShape(12.dp),
@@ -741,20 +887,24 @@ fun SettingsScreen(
                                 Icon(
                                     imageVector = Icons.Outlined.WarningAmber,
                                     contentDescription = null,
-                                    tint = if (uiState.maxNumTokensPreference > TokenEstimator.MAX_CONTEXT_TOKENS) {
-                                        MaterialTheme.colorScheme.onErrorContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    tint = when {
+                                        isHighCtx -> MaterialTheme.colorScheme.onErrorContainer
+                                        isLightCtx -> MaterialTheme.colorScheme.onSecondaryContainer
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
                                     },
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
-                                    text = stringResource(R.string.settings_max_tokens_warning),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (uiState.maxNumTokensPreference > TokenEstimator.MAX_CONTEXT_TOKENS) {
-                                        MaterialTheme.colorScheme.onErrorContainer
+                                    text = if (isLightCtx) {
+                                        stringResource(R.string.settings_max_tokens_light_hint)
                                     } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                        stringResource(R.string.settings_max_tokens_warning)
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = when {
+                                        isHighCtx -> MaterialTheme.colorScheme.onErrorContainer
+                                        isLightCtx -> MaterialTheme.colorScheme.onSecondaryContainer
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
                                     }
                                 )
                             }
@@ -770,7 +920,7 @@ fun SettingsScreen(
                                     .testTag("settings_context_fallback_reason")
                             ) {
                                 Text(
-                                    text = "Не удалось применить выбранный размер — используется ${uiState.activeMaxNumTokens}.",
+                                    text = "Принудительно выбрано ${uiState.activeMaxNumTokens} (вместо ${uiState.requestedMaxNumTokens}).",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onErrorContainer,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
